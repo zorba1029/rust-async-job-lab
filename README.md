@@ -15,6 +15,7 @@ Rust · Tokio · Axum으로 만드는 **비동기 로그 분석 서비스**이�
 | Docker Compose (backend + MySQL 8.4, healthcheck) | 완료 |
 | Axum 서버 (`multi_thread`, worker 2개) | 완료 |
 | `GET /health`, `GET /ready` (DB 확인 + 200ms 타임아웃) | 완료 |
+| DB 없이도 시작 (`connect_lazy`, `acquire_timeout` 3초) — MySQL 정지 시 `/ready`만 503 | 완료 |
 | `GET /debug/slow` (풀 포화 재현용 실험 엔드포인트) | 완료 |
 | `Probe<F>` — poll 횟수·시간·스레드를 기록하는 Future wrapper | 완료 |
 | SQLx migration (`jobs` 테이블), compose `migrate` 서비스 | 완료 |
@@ -51,6 +52,7 @@ curl -i http://localhost:3000/debug/slow  # DB 커넥션을 10초간 점유 (실
 
 DB pool이 `max_connections(1)`로 설정돼 있습니다.
 `/debug/slow`가 커넥션을 잡고 있는 동안 `/ready`를 호출하면 acquire에서 기다리다가 200ms 뒤 503이 되고, `/health`는 계속 200입니다.
+`/debug/slow`를 연달아 두 번 호출하면 두 번째 요청은 `acquire_timeout`(3초) 뒤 503으로 거절됩니다.
 "스레드가 막힌 것"과 "자원을 기다리는 것"의 차이를 `Probe` 로그로 확인할 수 있습니다.
 
 ## 설정
