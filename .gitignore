@@ -1,0 +1,14 @@
+backend/target/
+frontend/node_modules/
+frontend/dist/
+.DS_Store
+.env
+.env.*
+!.env.example
+.omc/
+backend/.omc/
+docs/
+work-data/
+mysql-data/
+~$*
+

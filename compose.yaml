@@ -1,0 +1,33 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root_lab
+      MYSQL_DATABASE: async_job_lab
+      MYSQL_USER: lab_db
+      MYSQL_PASSWORD: lab_db
+    healthcheck:
+      test: ["CMD", "mysql", "-h127.0.0.1", "-ulab_db", "-plab_db", "-e", "SELECT 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  
+  backend:
+    image: rust:1-bookworm
+    working_dir: /app
+    volumes: 
+      - ./backend:/app
+      - cargo-cache:/usr/local/cargo/registry
+      - build-cache:/app/target
+    environment:
+      DATABASE_URL: mysql://lab_db:lab_db@mysql:3306/async_job_lab
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command: sh -c "cargo install cargo-watch --locked && cargo watch --poll -x run"
+
+volumes:
+  cargo-cache:
+  build-cache:
