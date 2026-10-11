@@ -2,8 +2,10 @@
 name = "async-job-lab"
 version = "0.1.0"
 edition = "2024"
+# src/bin/migrate.rs가 추가되어 바이너리가 둘이므로, `cargo run`의 기본 대상을 지정한다.
+default-run = "async-job-lab"
 
 [dependencies]
 axum = "=0.8.6"
 tokio = { version = "=1.48.0", features = ["macros", "rt-multi-thread", "net", "time"] }
-sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "mysql"] }
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "mysql", "macros", "migrate"] }

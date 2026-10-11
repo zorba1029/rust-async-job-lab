@@ -1,17 +1,45 @@
+# ${VAR} 값은 같은 디렉터리의 .env에서 읽는다 (.env.example 참고).
+# ${VAR:?...}는 값이 없으면 compose가 시작 전에 이 메시지로 실패한다.
+
+# migrate와 backend가 공유하는 DB 접속 정보 (YAML anchor로 한 번만 정의)
+x-db-env: &db-env
+  DATABASE_URL: mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE}
+
 services:
   mysql:
     image: mysql:8.4
     environment:
-      MYSQL_ROOT_PASSWORD: root_lab
-      MYSQL_DATABASE: async_job_lab
-      MYSQL_USER: lab_db
-      MYSQL_PASSWORD: lab_db
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?.env가 없습니다. cp .env.example .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?.env가 없습니다. cp .env.example .env}
+      MYSQL_USER: ${MYSQL_USER:?.env가 없습니다. cp .env.example .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?.env가 없습니다. cp .env.example .env}
+    # DB 파일을 호스트의 프로젝트 루트 아래에 보관해 컨테이너를 지우고 다시 만들어도 남게 한다.
+    # 초기화하려면 스택을 내린 뒤 mysql-data/ 디렉터리를 지운다. (git에는 포함하지 않는다)
+    volumes:
+      - ./mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysql", "-h127.0.0.1", "-ulab_db", "-plab_db", "-e", "SELECT 1"]
+      # $$는 compose 치환을 건너뛰고 컨테이너 안의 환경 변수를 쓰게 한다.
+      # 변수 확장은 셸이 하므로 CMD가 아니라 CMD-SHELL이어야 한다.
+      test: ["CMD-SHELL", "mysql -h127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" -e 'SELECT 1'"]
       interval: 2s
       timeout: 2s
       retries: 30
   
+  # MySQL 컨테이너가 healthy가 된 뒤 backend/migrations를 한 번 적용하고 종료한다.
+  # 접속 대상은 compose 네트워크 안의 mysql:3306이다 (호스트의 MySQL이 아님).
+  migrate:
+    image: rust:1-bookworm
+    working_dir: /app
+    volumes:
+      - ./backend:/app
+      - cargo-cache:/usr/local/cargo/registry
+      - build-cache:/app/target
+    environment: *db-env
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command: cargo run --bin migrate
+
   backend:
     image: rust:1-bookworm
     working_dir: /app
@@ -19,13 +47,14 @@ services:
       - ./backend:/app
       - cargo-cache:/usr/local/cargo/registry
       - build-cache:/app/target
-    environment:
-      DATABASE_URL: mysql://lab_db:lab_db@mysql:3306/async_job_lab
+    environment: *db-env
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
       mysql:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     command: sh -c "cargo install cargo-watch --locked && cargo watch --poll -x run"
 
 volumes:

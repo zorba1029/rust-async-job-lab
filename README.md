@@ -17,17 +17,26 @@ Rust · Tokio · Axum으로 만드는 **비동기 로그 분석 서비스**이�
 | `GET /health`, `GET /ready` (DB 확인 + 200ms 타임아웃) | 완료 |
 | `GET /debug/slow` (풀 포화 재현용 실험 엔드포인트) | 완료 |
 | `Probe<F>` — poll 횟수·시간·스레드를 기록하는 Future wrapper | 완료 |
-| SQLx migration, `POST /jobs`, 조회, 취소, 파일 분석, Job Manager | 예정 |
+| SQLx migration (`jobs` 테이블), compose `migrate` 서비스 | 완료 |
+| MySQL 데이터 영속화 (`./mysql-data` bind mount) | 완료 |
+| `POST /jobs`, 조회, 취소, 파일 분석, Job Manager | 예정 |
 
 ## 빠른 시작
 
 호스트에 Rust나 MySQL을 설치할 필요 없이 Docker만 있으면 됩니다.
 
 ```bash
+cp .env.example .env
+```
+
+```bash
 docker compose up
 ```
 
-- 저장소 루트(`compose.yaml`이 있는 곳)에서 실행합니다.
+- 저장소 루트(`compose.yaml`이 있는 곳)에서 실행합니다. `.env`가 없으면 compose가 시작 전에 실패합니다.
+- 시작 순서는 `mysql`(healthy) → `migrate`(`backend/migrations` 적용 후 exit 0) → `backend`입니다. migration이 실패하면 backend는 시작하지 않습니다.
+- 새 migration을 추가한 뒤에는 `docker compose run --rm migrate`로 다시 적용합니다. 이미 적용된 migration 파일은 수정하지 않습니다.
+- MySQL 데이터는 `./mysql-data/`에 남으므로 `docker compose down` 후에도 유지됩니다. 초기화하려면 스택을 내린 뒤 이 디렉터리를 지웁니다.
 - backend 컨테이너는 `cargo watch --poll -x run`으로 동작하므로 `backend/src`를 저장하면 자동으로 다시 빌드·재시작합니다.
 - 첫 실행은 `cargo-watch` 설치와 crate 다운로드로 몇 분 걸립니다.
 - 컨테이너를 지우지 않는 한 설치는 유지됩니다 (`docker compose down` 후 `up`은 다시 설치).
@@ -48,16 +57,18 @@ DB pool이 `max_connections(1)`로 설정돼 있습니다.
 
 | 환경 변수 | 용도 | 기본값(compose) |
 |---|---|---|
-| `DATABASE_URL` | MySQL 접속 | `mysql://lab_db:lab_db@mysql:3306/async_job_lab` |
+| `MYSQL_ROOT_PASSWORD`, `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD` | `.env`에 두고 compose가 치환 | `.env.example` 참고 |
+| `DATABASE_URL` | MySQL 접속 (compose가 위 값으로 조합해 migrate·backend에 전달) | `mysql://lab_db:lab_db@mysql:3306/async_job_lab` |
 
 서비스 간 DB 주소는 `localhost`가 아니라 `mysql:3306`입니다. 포트 `3000`은 호스트의 `127.0.0.1`에만 공개됩니다.
-compose의 DB 비밀번호는 로컬 학습용 값이므로 실제 환경에 사용하지 마세요.
+`.env.example`의 DB 비밀번호는 로컬 학습용 값이므로 실제 환경에 사용하지 마세요.
+`MYSQL_*` 값은 `mysql-data/`가 비어 있는 첫 시작 때만 계정 생성에 쓰입니다. 나중에 바꾸려면 `mysql-data/`를 지우고 다시 시작해야 합니다.
 
 ## 구조
 
 ```
 async-job-lab/
-├── backend/        # Rust package (Cargo.toml, src/)
+├── backend/        # Rust package (Cargo.toml, src/, migrations/)
 ├── docs/           # 전체 설계 문서, 주간 기록
 ├── compose.yaml    # backend + mysql
 └── (예정) frontend/ fixtures/ scripts/ infra/
