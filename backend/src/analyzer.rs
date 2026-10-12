@@ -16,7 +16,6 @@
 
 // 아직 HTTP 경로에 연결하지 않아 테스트 밖에서는 쓰이지 않는다. 연결하면 이 줄을 지운다.
 #![allow(dead_code)]
-
 use std::fmt;
 
 /// jobs 테이블의 진행 checkpoint 컬럼과 같은 구성이다.
