@@ -20,7 +20,8 @@ Rust · Tokio · Axum으로 만드는 **비동기 로그 분석 서비스**이�
 | `Probe<F>` — poll 횟수·시간·스레드를 기록하는 Future wrapper | 완료 |
 | SQLx migration (`jobs` 테이블), compose `migrate` 서비스 | 완료 |
 | MySQL 데이터 영속화 (`./mysql-data` bind mount) | 완료 |
-| `POST /jobs`, 조회, 취소, 파일 분석, Job Manager | 예정 |
+| `LineAnalyzer` — 청크 단위 UTF-8 행 분석 (I/O 없는 순수 로직, 테스트 17개) | 완료 |
+| `POST /jobs`, 조회, 취소, 파일 I/O 연결, Job Manager | 예정 |
 
 ## 빠른 시작
 
