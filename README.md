@@ -5,6 +5,7 @@ Rust · Tokio · Axum으로 만드는 **비동기 로그 분석 서비스**이�
 
 요청 · Future · Tokio task · OS thread · DB 상태의 수명을 하나의 동작하는 서비스 안에서 연결해 이해하는 것이 목적입니다.
 전체 설계는 [`docs/Rust_Tokio_Axum_Project_Plan.docx`](docs/Rust_Tokio_Axum_Project_Plan.docx) (계획 버전 2.0)에 있습니다.
+진행 순서와 단계별 할 일은 [`PLAN.md`](PLAN.md)(전체 일정·인프라)와 [`backend/PLAN.md`](backend/PLAN.md)(코드 단계별 입력·기능·출력)에 정리되어 있습니다.
 
 ## 현재 상태
 

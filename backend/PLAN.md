@@ -1,0 +1,263 @@
+# backend 개발 계획
+
+Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코드의 **입력 · 기능 · 출력**, 체크리스트, 완료 기준을 적었습니다.
+전체 일정, 핵심 규칙, 인프라·배포, 작업 방식은 루트의 [`PLAN.md`](../PLAN.md)에 있습니다.
+
+- 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
+- 진행 상황 기준일: 2026-10-12
+- 경로는 `backend/` 기준입니다 (`src/analyzer.rs` = `backend/src/analyzer.rs`).
+
+---
+
+## 모듈 구성 (계획서 §14)
+
+| 파일 | 책임 | 상태 |
+|---|---|---|
+| `src/main.rs` | 설정, pool 생성, 서버 시작 (이후 종료 연결) | ✅ |
+| `src/api.rs` | Router, handler, extractor | ✅ |
+| `src/probe.rs` | `Probe<F>`: poll 관찰용 Future wrapper | ✅ |
+| `src/analyzer.rs` | 파일 읽기와 통계 계산 | 🔶 |
+| `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
+| `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001 |
+| `src/model.rs` | 요청, 응답, Job 상태 타입 | ⬜ 3주차 |
+| `src/repository.rs` | SQL 접근 | ⬜ 3주차 |
+| `src/error.rs` | 서비스 오류 → HTTP 응답 | ⬜ 3주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적 | ⬜ 4주차 |
+| `tests/` | API와 작업 수명 통합 검증 | ⬜ |
+
+## Job 상태 전이
+
+```
+queued ──► running ──► succeeded
+  │           │    └──► failed
+  │           ├──► cancelling ──► cancelled   (종료 확인 후)
+  │           └──► timed_out                  (종료 확인 후)
+  └──► cancelled                              (대기 중 취소는 바로 확정)
+```
+
+- `cancelling`에서도 완료나 실패가 먼저 확정될 수 있습니다. 먼저 확정된 결과는 이후의 취소 요청으로 덮어쓰지 않습니다.
+- 모든 전이는 `status`와 `version`을 조건으로 건 UPDATE로 합니다. `rows_affected == 0`이면 다른 경로가 먼저 바꾼 것입니다.
+
+---
+
+## 1주차 — 서버 골격과 DB 연결 ✅
+
+**목표:** `/health`와 `/ready`를 분리하고, DB가 없어도 서버가 시작하게 합니다.
+
+| 구성 요소 | 입력 | 기능 | 출력 |
+|---|---|---|---|
+| `GET /health` | HTTP 요청 | DB와 무관한 생존 확인 | 200 |
+| `GET /ready` | HTTP 요청 | pool에서 연결을 얻어 `SELECT 1`, 전체 200ms 제한 (`select!`) | 200 / 503 |
+| `GET /debug/slow` | HTTP 요청 | 연결을 10초 점유 (풀 포화 실험용) | 200 / 503 |
+| `Probe<F>` | 감쌀 Future | poll마다 횟수·시간·thread ID 출력 | 내부 Future의 결과를 그대로 반환 |
+| pool (`main.rs`) | `DATABASE_URL` | `connect_lazy` + `acquire_timeout(3s)` + `max_connections(1)` | DB 없이도 시작하는 서버 |
+| `migrate` | `DATABASE_URL`, `migrations/*.sql` (컴파일 시 포함) | 적용되지 않은 migration만 순서대로 적용 | exit 0 / 0이 아닌 값 |
+| `0001_create_jobs.sql` | — | `jobs`: 상태·`version`·시간·제어·진행 컬럼, `(status, created_at)` 인덱스 | 스키마 |
+
+**관찰한 것**
+- [x] `connect` → `connect_lazy`: 시작 시점의 DB 의존성 제거. URL만 검사하므로 async가 아니고, 실제 연결은 첫 `acquire()`에서 맺음
+- [x] `acquire_timeout` 비교: 포화 시 두 번째 요청이 30초 설정에서는 약 18.9초 대기 후 200, 3초 설정에서는 3.0초 후 503
+- [x] Probe로 확인한 Waker 출처: **pool 반환** / **I/O driver(epoll)** / **time driver(timeout)**
+- [x] 8.9초를 기다려도 poll은 2번. 기다리는 동안 worker thread를 쓰지 않음
+- [x] 첫 연결 handshake 20~30ms, 그중 poll 한 번이 약 11~15ms 동안 CPU 사용 (TLS/인증 계산으로 추정)
+- [x] `multi_thread`에서 같은 Future가 thread 2와 3을 오가며 poll됨
+
+---
+
+## 2주차 — 청크 단위 파일 분석 🔶
+
+**목표:** 파일 전체를 메모리에 올리지 않고 UTF-8 로그를 나누어 읽으며 집계합니다. 분석 중에도 다른 HTTP 요청에 응답합니다.
+
+**의미:** 첫 핵심 로직이자, "`multi_thread`도 긴 동기 계산을 자동으로 선점하지 않는다"를 확인하는 단계입니다.
+
+### 2-1. `LineAnalyzer` — I/O 없는 순수 로직 ✅
+
+| | 내용 |
+|---|---|
+| **입력** | `new(pattern, max_line_bytes)` → `feed(chunk: &[u8])` 여러 번 → `finish()` |
+| **기능** | 청크를 `'\n'`마다 잘라 완성된 행을 처리합니다. 끝나지 않은 행은 `pending`에 보관했다가 다음 청크와 합칩니다. 행마다 길이 → UTF-8 → 포함 여부를 검사합니다. |
+| **출력** | `feed` → `Ok(())`(결과는 내부에 누적) / `Err(InvalidUtf8 \| LineTooLong)`<br>`stats()` → 중간 진행량<br>`finish()` → `Stats { bytes_read, lines_scanned, matching_lines }` |
+
+규칙
+- 마지막 행에 개행이 없어도 1행입니다. 끝의 `'\n'`은 빈 행을 만들지 않습니다.
+- 대소문자를 구분하고, 한 행에 여러 번 나와도 1로 셉니다.
+- 행 길이 한도는 `'\n'`이 오기 전이라도 넘는 즉시 실패합니다 (메모리 사용을 행 길이 한도로 묶기 위해).
+- 테스트 17개. 대부분 청크 크기를 1바이트부터 전체 길이까지 바꿔 가며 같은 결과인지 확인합니다(`run_all_chunk_sizes`).
+
+### 2-2. 정리와 개념 확인 ⬜ ← 다음 시작점
+
+- [ ] `analyzer.rs`의 "생각해 볼 것" 질문
+  - `'\n'`으로 먼저 나누면 UTF-8 검사가 왜 안전한가 (0x0A가 멀티바이트 문자 안에 나올 수 있나)
+  - 검색 문자열이 청크 경계에 걸쳐도 왜 제대로 매칭되는가
+  - 복사 없이 chunk 슬라이스를 그대로 검사할 수 있는 경우는 언제인가
+  - `finish`가 `self`를 받는 이유
+- [ ] 리뷰 반영: `pending`이 비어 있으면 `concat` 없이 슬라이스를 그대로 검사, 필요 없는 `[..]` 제거
+
+### 2-3. 실제 파일 읽기 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | 입력 디렉터리 기준 상대 경로(`sample.log`), 검색 문자열, 청크 크기, 행 길이 한도 |
+| **기능** | 경로가 입력 디렉터리 밖으로 벗어나지 않는지 검사 → `tokio::fs::File`로 청크를 읽어 `feed` → `finish` |
+| **출력** | `Stats` / 오류 (파일 없음, 경로 위반, `InvalidUtf8`, `LineTooLong`) |
+
+- [ ] 경로 검증 (`../` 차단). 3주차 `POST /jobs`의 400 응답으로 이어짐
+- [ ] 실습용 청크 지연 옵션 (작은 파일은 너무 빨리 끝나므로)
+- [ ] 입력 파일과 디렉터리 mount는 루트 [`PLAN.md`](../PLAN.md) 참고
+
+### 2-4. 관찰 실험 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | 실험용 endpoint 호출 (예: `GET /debug/analyze?file=...&contains=...`) |
+| **기능** | 분석 중 await 전후의 thread ID 기록, 동시에 `/health` 호출 |
+| **출력** | 집계 JSON, trace 로그 |
+
+- [ ] 여러 요청을 동시에 실행하며 worker thread ID 변화 관찰
+- [ ] `tokio::fs`가 내부적으로 blocking pool을 쓰는 것 확인
+- [ ] 긴 동기 계산을 async 안에서 돌리면 worker가 막히는 것 재현 → `spawn_blocking` 등과 비교
+
+**완료 기준:** 파일 전체를 적재하지 않고 분석하며 다른 HTTP 요청에 응답합니다. multi_thread도 긴 동기 계산을 선점하지 않음을 설명할 수 있습니다.
+
+---
+
+## 3주차 — 접수와 조회 API ⬜
+
+**목표:** `POST /jobs`가 Queued 레코드를 commit한 뒤에 202를 반환합니다. `GET /jobs/{id}`로 저장된 상태를 조회합니다.
+
+**의미:** 가장 중요한 **저장 경계**를 처음 구현합니다. "응답했다 = 서비스가 책임지기 시작했다"를 DB commit으로 보장합니다.
+
+| API | 입력 | 기능 | 출력 |
+|---|---|---|---|
+| `POST /jobs` | JSON `{"file": "sample.log", "contains": "ERROR"}` | 검증(경로, 빈 문자열) → `INSERT ... status='queued'` → commit 확인 | **202** `{"job_id":"job-1","status":"queued"}` / 400 / 503 |
+| `GET /jobs/{id}` | `job-1` | DB에서 현재 스냅샷 조회 | **200** `{job_id, status, bytes_read, lines_scanned, matching_lines, updated_at, ...}` / 404 |
+
+- [ ] `model.rs`, `repository.rs`, `error.rs` 추가
+- [ ] 시간은 앱이 UTC로 명시해서 넣음 (`created_at`, `updated_at`). sqlx 세션은 `time_zone='+00:00'`
+- [ ] `job-{id}` ↔ 내부 `BIGINT UNSIGNED` id 변환
+- [ ] backend를 재시작해도 조회되는지 확인
+- [ ] pool 대기와 SQL timeout 관찰
+
+**완료 기준:** 저장 경계가 명확하고 DB 오류를 성공으로 보고하지 않습니다. query와 transaction이 기다리는 동안 연결과 요청 데이터의 소유자를 설명할 수 있습니다.
+
+---
+
+## 4주차 — Job Manager와 실행 ⬜
+
+**목표:** Manager와 Job task를 분리합니다. Queued를 골라 Running으로 바꾸고 분석한 뒤, 결과와 Succeeded를 같은 transaction으로 저장합니다.
+
+**의미:** HTTP 요청이 끝나도 작업이 계속되는 구조입니다. HTTP 연결 task와 Job task가 다르다는 것을 코드로 구분합니다.
+
+| 구성 요소 | 입력 | 기능 | 출력 |
+|---|---|---|---|
+| Manager (Tokio task) | 명령 채널(`mpsc`) | DB에서 Queued 선택 → 조건부 UPDATE로 Running 전이 → Job task spawn → `JoinSet`으로 완료·panic 수집 | 상태 전이 기록 |
+| Job task | Job ID, `JobSpec` | 2주차 분석 함수 실행 | `Stats` / 오류 |
+| 결과 저장 | Job ID, `Stats` | `job_results` INSERT + `status='succeeded'`를 한 transaction으로 | commit |
+| `0002` migration | — | `job_results` (`job_id` PK이자 FK, 최종 집계) | 스키마 |
+
+- [ ] `UPDATE jobs SET status='running', version=version+1, started_at=? WHERE id=? AND status='queued' AND version=?`
+- [ ] 분석 중 DB 연결·transaction을 붙잡지 않음
+- [ ] worker thread 수(W)와 동시 실행 수(N)를 독립적으로 설정
+- [ ] panic이 나도 Manager와 다른 Job은 계속 동작
+
+**완료 기준:** 요청 종료 후에도 작업이 계속되고 완료·panic을 수집합니다. `Send`와 `'static` 제약을 소유권 관점에서 설명합니다.
+
+---
+
+## 5주차 — 한도 분리 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | 설정값 N(기본 2), Q(기본 8), P(pool), 명령 채널 용량 |
+| **기능** | 실행 자리(semaphore 등)를 확보한 뒤 시작, 대기 수가 Q를 넘으면 접수 거절 |
+| **출력** | 정상 202, 포화 **503** |
+
+- [ ] 한도를 환경 변수로 (`DB_MAX_CONNECTIONS` 등 — 1주차 보류 항목)
+- [ ] permit을 누가 들고 있는지와 실제 작업 수명이 일치하는지 검토
+- [ ] pool 부족이 무제한 task 대기로 번지지 않음
+
+**완료 기준:** 다수 요청에서 실제 실행 수와 backlog 한도가 유지됩니다.
+
+---
+
+## 6주차 — 진행량 checkpoint와 대기 Job 취소 ⬜
+
+| 기능 / API | 입력 | 기능 | 출력 |
+|---|---|---|---|
+| checkpoint | `LineAnalyzer::stats()` | 일정 간격으로 진행 컬럼과 `updated_at` UPDATE | 조회 응답의 진행량 |
+| `POST /jobs/{id}/cancel` | Job ID | `cancel_requested` 저장 → Queued면 `cancelled` 확정 | **202** / 404 / 409 (이미 종료) |
+
+- [ ] 취소와 실행 시작의 경합: 둘 다 조건부 UPDATE → `rows_affected`로 승패 판정
+- [ ] 조회 스냅샷이 조금 늦을 수 있음을 `updated_at`으로 표시
+
+**완료 기준:** 취소가 확정된 대기 작업은 시작되지 않습니다.
+
+---
+
+## 7주차 — 실행 중 취소와 timeout ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | 취소 요청 (DB `cancel_requested` + 메모리 `CancellationToken`), 실행 예산 `timeout_ms` |
+| **기능** | 분석 루프가 청크 사이에서 토큰 확인 → 중단 → 종료 확인 후 상태 확정 |
+| **출력** | `cancelling` → `cancelled`, 또는 `timed_out` |
+
+- [ ] 메모리 통지가 누락돼도 Manager가 DB의 취소 의도를 주기적으로 다시 읽음
+- [ ] 완료·취소·timeout 경합에서 최종 상태가 뒤집히지 않음
+- [ ] `select!`에서 Future를 유지할지 drop할지와 그 이유
+
+**완료 기준:** 취소 요청, 실제 중단, 최종 commit을 구분해서 설명합니다.
+
+---
+
+## 8주차 — DB 장애 처리 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | MySQL 정지, 느린 쿼리, 연결 끊김 |
+| **기능** | 접수·실행 시작 제한, retry 횟수·시간 제한, 결과 불명확 상태 기록 |
+| **출력** | `/ready` 503, 접수 503, 관찰 가능한 "저장 대기" 상태 |
+
+- [ ] commit 성공 여부를 모르는 경우와 아예 전송되지 않은 경우를 구분
+- [ ] SQL Future를 drop해도 서버의 쿼리·commit이 취소됐다고 단정하지 않음
+- [ ] 자동 재전송으로 인한 중복 실행 경계 기록
+
+**완료 기준:** health와 ready를 구분하고, 결과 불명확 상태를 숨기지 않습니다.
+
+---
+
+## 9주차 — 재시작 복구 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | 시작 시점의 DB 상태 |
+| **기능** | `queued` → 다시 대기열로 / 이전 `running`·`cancelling` → `failed` + `process_interrupted` / 취소 의도가 있는 `queued` → `cancelled` / 입력 파일이 없으면 `input_missing` |
+| **출력** | 영구 `running`이 남지 않은 DB, 완료 이력 보존 |
+
+- [ ] `(status, created_at)` 인덱스로 오래된 Queued부터 재적재
+- [ ] 오프셋부터 이어 하기는 하지 않음. 필요하면 새 Job으로 재시도
+
+**완료 기준:** 복구 후 상태가 영구 Running에 남지 않고 완료 이력이 보존됩니다.
+
+---
+
+## 10주차 — 정상 종료 ⬜
+
+| | 내용 |
+|---|---|
+| **입력** | SIGTERM |
+| **기능** | ① readiness와 새 접수 차단 ② 대기 Job은 `queued`로 남김 ③ 실행 Job에 유예 시간 ④ 유예 후 취소 요청과 종료 이유 저장 ⑤ task 종료와 DB 반영 확인 후 pool·프로세스 종료 |
+| **출력** | 정상 종료된 프로세스, 다음 시작에서 복구 가능한 DB |
+
+**완료 기준:** 정상 종료와 강제 종료를 구분하고 각각의 DB 상태를 설명합니다.
+
+---
+
+## 코드 메모
+
+| 항목 | 언제 |
+|---|---|
+| analyzer "생각해 볼 것" 질문 4개, `concat` 할당 개선 | 2-2 |
+| `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
+| `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
+| `analyzer.rs`의 `#![allow(dead_code)]` — HTTP 경로에 연결하면 제거 | 2-4 또는 4주차 |
