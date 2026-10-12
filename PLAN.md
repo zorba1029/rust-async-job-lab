@@ -32,7 +32,7 @@
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 2주차 2-2 (analyzer 개념 질문과 리뷰 반영) → [`backend/PLAN.md`](backend/PLAN.md) 2주차
+**다음 시작점:** 2주차 2-3 (실제 파일 읽기) → [`backend/PLAN.md`](backend/PLAN.md) 2주차
 
 ---
 

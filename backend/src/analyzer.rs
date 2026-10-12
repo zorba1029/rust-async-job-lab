@@ -118,22 +118,27 @@ impl LineAnalyzer {
         // - 첫 행만 이전 청크에서 넘어온 pending과 합쳐진다.
         // - 마지막 '\n' 뒤에 남은 바이트는 pending에 보관하고, 행 길이 한도를 넘으면 즉시 실패한다.
         //
-        // 생각해 볼 것 (다음에 이야기할 것):
-        // - 청크 경계가 "가"(3바이트)의 한가운데를 자를 수 있다. 그런데 '\n' 기준으로 행을 먼저
-        //   나눈 뒤 UTF-8을 검사하면 왜 안전할까? (0x0A가 멀티바이트 문자 안에 나타날 수 있나?)
-        // - 검색 문자열이 청크 경계에 걸쳐 있어도 행 단위로 검사하면 왜 문제가 없나?
-        // - pending에 복사하지 않고 chunk 슬라이스를 그대로 검사할 수 있는 경우는 언제인가?
-        //   (지금은 concat이 행마다 새 Vec을 만든다)
+        // 왜 안전한가:
+        // - 청크 경계는 "가"(EA B0 80)의 한가운데를 자를 수 있지만, UTF-8 검사는 완성된 행 단위로만 한다.
+        //   UTF-8의 멀티바이트 문자는 모든 바이트가 1로 시작(0x80 이상)하므로 0x0A는 문자 안에
+        //   나타날 수 없다. 따라서 '\n'에서 자른 행은 항상 온전한 문자로만 이루어진다. (UTF-16에서는 성립하지 않음)
+        // - 포함 검사도 완성된 행에만 하므로, 검색 문자열이 청크 경계에 걸쳐도 pending으로 이어 붙인 뒤 매칭된다.
+        // - pending이 비어 있으면(청크의 첫 행이 아니거나 이전 조각이 없으면) chunk 슬라이스를 그대로 검사한다.
+        //   새 Vec 할당은 청크당 최대 1번(첫 행)이다.
         self.stats.bytes_read += chunk.len() as u64;
 
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let line = &rest[..pos];
             rest = &rest[pos+1..];
-            let log_line = [&self.pending, &line[..]].concat(); 
-            self.pending.clear();
-        
-            self.complete_line(&log_line)?;
+            // pending이 비어 있으면 chunk 슬라이스를 복사 없이 그대로 검사한다.
+            if self.pending.is_empty() {
+                self.complete_line(&line)?;
+            } else {
+                let log_line = [&self.pending, &line[..]].concat(); 
+                self.pending.clear();
+                self.complete_line(&log_line)?;
+            }
         }
 
         self.pending.extend_from_slice(&rest[..]);
@@ -152,8 +157,8 @@ impl LineAnalyzer {
         // pending에 남은 바이트는 '\n' 없는 마지막 행이다. 비어 있으면 행을 더 세지 않는다.
         // mem::take로 pending을 빈 Vec과 맞바꿔 꺼낸다 (&self.pending을 빌린 채 &mut self를 쓸 수 없다).
         //
-        // 생각해 볼 것 (다음에 이야기할 것):
-        // - finish가 &mut self가 아니라 self를 받는 이유는? 호출한 뒤에 feed()를 부를 수 있나?
+        // self(값)를 받으므로 호출하면 analyzer가 move된다. finish 뒤에 feed를 부르는 코드는
+        // 컴파일되지 않는다(E0382). "마지막 호출"을 런타임 검사가 아니라 타입으로 강제한다.
         if self.pending.len() > 0 {
             let line = std::mem::take(&mut self.pending);
             self.complete_line(&line)?;
