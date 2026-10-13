@@ -47,7 +47,11 @@ services:
       - ./backend:/app
       - cargo-cache:/usr/local/cargo/registry
       - build-cache:/app/target
-    environment: *db-env
+      # [Oct 13, 2026] 분석할 입력 로그. read-only라서 처리 중에 컨테이너가 입력을 바꿀 수 없다.
+      - ./backend/fixtures:/data/input:ro
+    environment:
+      <<: *db-env
+      INPUT_DIR: /data/input
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

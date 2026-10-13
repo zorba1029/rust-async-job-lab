@@ -1,0 +1,12 @@
+2026-10-13T09:00:00.120Z INFO  server started on 0.0.0.0:3000
+2026-10-13T09:00:01.004Z INFO  request id=r-001 GET /health 200
+2026-10-13T09:00:02.310Z WARN  request id=r-002 GET /ready 503 db acquire timed out
+2026-10-13T09:00:03.002Z ERROR job id=job-1 failed: input_missing
+2026-10-13T09:00:04.455Z INFO  job id=job-2 started
+2026-10-13T09:00:05.019Z INFO  job id=job-2 progress bytes_read=65536
+2026-10-13T09:00:06.770Z ERROR job id=job-3 failed: line_too_long
+2026-10-13T09:00:07.101Z INFO  job id=job-2 succeeded lines=38000 matching=112
+2026-10-13T09:00:08.230Z WARN  pool saturated, rejecting request id=r-007
+2026-10-13T09:00:09.900Z INFO  사용자 요청 접수 id=r-008
+2026-10-13T09:00:10.312Z ERROR 분석 실패 id=job-4 원인=invalid_utf8
+2026-10-13T09:00:11.640Z INFO  shutting down: draining 1 running job

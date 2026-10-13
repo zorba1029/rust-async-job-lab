@@ -17,6 +17,11 @@
 // 아직 HTTP 경로에 연결하지 않아 테스트 밖에서는 쓰이지 않는다. 연결하면 이 줄을 지운다.
 #![allow(dead_code)]
 use std::fmt;
+use std::path::{Path, PathBuf, Component};
+use tokio::io::{
+    AsyncReadExt,
+};
+
 
 /// jobs 테이블의 진행 checkpoint 컬럼과 같은 구성이다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,27 +116,28 @@ impl LineAnalyzer {
         Ok(())
     }
 
+    //-- feed() --
+    // chunk를 '\n'마다 잘라 완성된 행을 처리한다.
+    // - line: 이번 행('\n' 앞), rest: 아직 '\n'을 찾아보지 않은 나머지 입력.
+    //   둘 다 chunk를 빌린 슬라이스라 복사가 없다. 한 변수로 두 역할을 하면 행이나 나머지 입력을 잃는다.
+    // - 첫 행만 이전 청크에서 넘어온 pending과 합쳐진다.
+    // - 마지막 '\n' 뒤에 남은 바이트는 pending에 보관하고, 행 길이 한도를 넘으면 즉시 실패한다.
+    //
+    // 왜 안전한가:
+    // - 청크 경계는 "가"(EA B0 80)의 한가운데를 자를 수 있지만, UTF-8 검사는 완성된 행 단위로만 한다.
+    //   UTF-8의 멀티바이트 문자는 모든 바이트가 1로 시작(0x80 이상)하므로 0x0A는 문자 안에
+    //   나타날 수 없다. 따라서 '\n'에서 자른 행은 항상 온전한 문자로만 이루어진다. (UTF-16에서는 성립하지 않음)
+    // - 포함 검사도 완성된 행에만 하므로, 검색 문자열이 청크 경계에 걸쳐도 pending으로 이어 붙인 뒤 매칭된다.
+    // - pending이 비어 있으면(청크의 첫 행이 아니거나 이전 조각이 없으면) chunk 슬라이스를 그대로 검사한다.
+    //   새 Vec 할당은 청크당 최대 1번(첫 행)이다.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), AnalyzeError> {
-        // chunk를 '\n'마다 잘라 완성된 행을 처리한다.
-        // - line: 이번 행('\n' 앞), rest: 아직 '\n'을 찾아보지 않은 나머지 입력.
-        //   둘 다 chunk를 빌린 슬라이스라 복사가 없다. 한 변수로 두 역할을 하면 행이나 나머지 입력을 잃는다.
-        // - 첫 행만 이전 청크에서 넘어온 pending과 합쳐진다.
-        // - 마지막 '\n' 뒤에 남은 바이트는 pending에 보관하고, 행 길이 한도를 넘으면 즉시 실패한다.
-        //
-        // 왜 안전한가:
-        // - 청크 경계는 "가"(EA B0 80)의 한가운데를 자를 수 있지만, UTF-8 검사는 완성된 행 단위로만 한다.
-        //   UTF-8의 멀티바이트 문자는 모든 바이트가 1로 시작(0x80 이상)하므로 0x0A는 문자 안에
-        //   나타날 수 없다. 따라서 '\n'에서 자른 행은 항상 온전한 문자로만 이루어진다. (UTF-16에서는 성립하지 않음)
-        // - 포함 검사도 완성된 행에만 하므로, 검색 문자열이 청크 경계에 걸쳐도 pending으로 이어 붙인 뒤 매칭된다.
-        // - pending이 비어 있으면(청크의 첫 행이 아니거나 이전 조각이 없으면) chunk 슬라이스를 그대로 검사한다.
-        //   새 Vec 할당은 청크당 최대 1번(첫 행)이다.
         self.stats.bytes_read += chunk.len() as u64;
 
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let line = &rest[..pos];
             rest = &rest[pos+1..];
-            // pending이 비어 있으면 chunk 슬라이스를 복사 없이 그대로 검사한다.
+            //-- pending이 비어 있으면 chunk 슬라이스를 복사 없이 그대로 검사한다.
             if self.pending.is_empty() {
                 self.complete_line(&line)?;
             } else {
@@ -153,18 +159,130 @@ impl LineAnalyzer {
         Ok(())
     }
 
+    // pending에 남은 바이트는 '\n' 없는 마지막 행이다. 비어 있으면 행을 더 세지 않는다.
+    // mem::take로 pending을 빈 Vec과 맞바꿔 꺼낸다 (&self.pending을 빌린 채 &mut self를 쓸 수 없다).
+    //
+    // self(값)를 받으므로 호출하면 analyzer가 move된다. finish 뒤에 feed를 부르는 코드는
+    // 컴파일되지 않는다(E0382). "마지막 호출"을 런타임 검사가 아니라 타입으로 강제한다.
     pub fn finish(mut self) -> Result<Stats, AnalyzeError> {
-        // pending에 남은 바이트는 '\n' 없는 마지막 행이다. 비어 있으면 행을 더 세지 않는다.
-        // mem::take로 pending을 빈 Vec과 맞바꿔 꺼낸다 (&self.pending을 빌린 채 &mut self를 쓸 수 없다).
-        //
-        // self(값)를 받으므로 호출하면 analyzer가 move된다. finish 뒤에 feed를 부르는 코드는
-        // 컴파일되지 않는다(E0382). "마지막 호출"을 런타임 검사가 아니라 타입으로 강제한다.
         if self.pending.len() > 0 {
             let line = std::mem::take(&mut self.pending);
             self.complete_line(&line)?;
         }
         Ok(self.stats)
     }
+}
+
+// ---------------------------------------------------------------------------
+// 파일 읽기 (2-3)
+//
+// 입력 파일은 INPUT_DIR(compose: ./backend/fixtures → /data/input, read-only) 아래에 있다.
+// 요청은 그 디렉터리 기준 상대 경로(input_key, 예: "sample.log")만 받는다.
+// ---------------------------------------------------------------------------
+
+/// 파일 읽기 한 번에 넘기는 기본 크기
+pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
+/// 기본 행 길이 한도 ('\n' 제외)
+pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub enum AnalyzeFileError {
+    /// input_key가 입력 디렉터리 밖을 가리키거나 형식이 잘못됨
+    InvalidPath,
+    /// 파일 열기·읽기 실패 (NotFound 포함)
+    Io(std::io::Error),
+    /// 내용 분석 실패 (InvalidUtf8, LineTooLong 등)
+    Analyze(AnalyzeError),
+}
+
+impl AnalyzeFileError {
+    /// jobs.error_code에 저장할 기계용 코드
+    pub fn code(&self) -> &'static str {
+        match self {
+            AnalyzeFileError::InvalidPath => "invalid_path",
+            AnalyzeFileError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => "input_missing",
+            AnalyzeFileError::Io(_) => "io_error",
+            AnalyzeFileError::Analyze(e) => e.code(),
+        }
+    }
+}
+
+// 메시지에 경로나 행 내용을 넣지 않는다.
+impl fmt::Display for AnalyzeFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnalyzeFileError::InvalidPath => write!(f, "input path is not allowed"),
+            AnalyzeFileError::Io(e) => write!(f, "cannot read input: {}", e.kind()),
+            AnalyzeFileError::Analyze(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for AnalyzeFileError {}
+
+// `?`로 하위 오류를 AnalyzeFileError로 바꿀 수 있게 한다.
+impl From<std::io::Error> for AnalyzeFileError {
+    fn from(e: std::io::Error) -> Self {
+        AnalyzeFileError::Io(e)
+    }
+}
+
+impl From<AnalyzeError> for AnalyzeFileError {
+    fn from(e: AnalyzeError) -> Self {
+        AnalyzeFileError::Analyze(e)
+    }
+}
+
+/// 입력 디렉터리 기준 상대 경로를 검증하고 실제 경로를 만든다. 파일 시스템은 보지 않는다.
+// - 허용 목록 방식: 일반 이름(Component::Normal)만 허용하고 그 밖의 조각(RootDir, ParentDir, CurDir,
+//   Windows Prefix 등)은 종류를 따지지 않고 거절한다. 거절 목록 방식은 빠뜨린 종류가 그대로 통과한다.
+// - 빈 문자열은 조각이 하나도 없어 루프를 지나치므로, Normal이 1개 이상인지 따로 확인한다.
+// - 절대 경로를 막는 이유: Path::join은 인자가 절대 경로면 기준 경로를 버린다.
+//   input_dir.join("/etc/passwd") == "/etc/passwd"
+// - 글자만 검사하므로 입력 디렉터리 안의 심볼릭 링크가 밖을 가리키는 경우는 막지 못한다.
+//   입력 디렉터리는 read-only로 직접 관리하므로 지금은 범위 밖으로 둔다.
+pub fn resolve_input_path(input_dir: &Path, input_key: &str) -> Result<PathBuf, AnalyzeFileError> {
+    let mut normal_count = 0;
+    for comp in Path::new(input_key).components() {
+        match comp {
+            Component::Normal(_) => normal_count += 1,
+            //-- i.e. Component::RootDir | Component:: ParentDir | Component::CurDir 
+            _ => return Err(AnalyzeFileError::InvalidPath),
+        }
+    }
+    
+    if normal_count == 0 {
+        return Err(AnalyzeFileError::InvalidPath);
+    }
+    Ok(input_dir.join(input_key))
+}
+
+/// 파일을 chunk_bytes씩 읽어 LineAnalyzer에 넘기고 최종 집계를 반환한다.
+/// 파일 전체를 메모리에 올리지 않는다. chunk_bytes는 0보다 커야 한다.
+// - 버퍼 하나를 재사용한다. 메모리 사용량은 chunk_bytes + max_line_bytes(pending 상한)에 비례하고
+//   파일 크기와는 무관하다. read_to_end는 파일 크기에 비례한다.
+// - read는 "최대" 버퍼 크기만큼 읽는다. 파일 중간에서도 적게 읽힐 수 있으므로(부분 읽기)
+//   n < chunk_bytes를 끝으로 보면 안 되고, n == 0일 때만 파일 끝이다.
+// - 크기 0인 버퍼로 read하면 항상 0이 반환되어 파일 끝으로 착각한다. 그래서 최소 1바이트로 둔다.
+// - tokio::fs의 read가 실제로 어느 thread에서 실행되는지는 2-4에서 관찰한다.
+pub async fn analyze_file(
+    path: &Path,
+    pattern: &str,
+    max_line_bytes: usize,
+    chunk_bytes: usize,
+) -> Result<Stats, AnalyzeFileError> {
+    let mut analyzer = LineAnalyzer::new(pattern, max_line_bytes)?;
+    let mut input_file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0u8; chunk_bytes.max(1)];
+    loop {
+        let n = input_file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        analyzer.feed(&buffer[..n])?;
+    }
+
+    Ok(analyzer.finish()?)
 }
 
 #[cfg(test)]
@@ -318,5 +436,78 @@ mod tests {
         analyzer.feed(b"ERROR a\nok\nERR").unwrap();
         // 아직 '\n'을 만나지 못한 "ERR"는 행으로 세지 않는다.
         assert_eq!(analyzer.stats(), stats(14, 2, 1));
+    }
+
+    // 파일 경로 검증 (2-3)
+
+    #[test]
+    fn resolves_plain_and_nested_names() {
+        let dir = Path::new("/data/input");
+        assert_eq!(resolve_input_path(dir, "sample.log").unwrap(), dir.join("sample.log"));
+        assert_eq!(resolve_input_path(dir, "logs/app.log").unwrap(), dir.join("logs/app.log"));
+    }
+
+    #[test]
+    fn rejects_paths_outside_input_dir() {
+        let dir = Path::new("/data/input");
+        for key in ["", ".", "../etc/passwd", "logs/../../secret", "/etc/passwd", "./sample.log"] {
+            assert!(
+                matches!(resolve_input_path(dir, key), Err(AnalyzeFileError::InvalidPath)),
+                "input_key={key:?} should be rejected"
+            );
+        }
+    }
+
+    // 파일 읽기 (2-3)
+
+    /// 테스트마다 별도의 임시 파일을 만든다. 같은 이름이 겹치지 않도록 프로세스 ID를 붙인다.
+    fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("async-job-lab-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn analyzes_file_with_any_chunk_size() {
+        let contents = "INFO 시작\nERROR 실패 하나\nWARN 느림\nERROR 실패 둘".as_bytes();
+        let path = temp_file("mixed.log", contents);
+        // 청크 크기가 바뀌어도 결과는 같아야 한다 (1바이트, 문자 중간에서 잘리는 크기, 기본값)
+        for chunk_bytes in [1, 2, 5, DEFAULT_CHUNK_BYTES] {
+            let result = analyze_file(&path, "ERROR", MAX, chunk_bytes).await;
+            assert_eq!(result.unwrap(), stats(contents.len(), 4, 2), "chunk_bytes={chunk_bytes}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_file_has_no_lines() {
+        let path = temp_file("empty.log", b"");
+        assert_eq!(analyze_file(&path, "E", MAX, 4).await.unwrap(), stats(0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_input_missing() {
+        let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
+        let err = analyze_file(&path, "E", MAX, 4).await.unwrap_err();
+        assert_eq!(err.code(), "input_missing");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_file_fails_with_line_number() {
+        let path = temp_file("invalid.log", b"ok\n\xff\nok\n");
+        let err = analyze_file(&path, "E", MAX, 2).await.unwrap_err();
+        assert!(
+            matches!(err, AnalyzeFileError::Analyze(AnalyzeError::InvalidUtf8 { line: 2 })),
+            "got {err:?}"
+        );
+        assert_eq!(err.code(), "invalid_utf8");
+    }
+
+    #[tokio::test]
+    async fn empty_pattern_fails_before_opening_file() {
+        let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
+        let err = analyze_file(&path, "", MAX, 4).await.unwrap_err();
+        assert_eq!(err.code(), "empty_pattern");
     }
 }

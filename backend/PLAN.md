@@ -93,7 +93,7 @@ queued ──► running ──► succeeded
   - `finish`가 `self`를 받는 이유
 - [x] 리뷰 반영: `pending`이 비어 있으면 `concat` 없이 슬라이스를 그대로 검사 (할당이 행마다 → 청크당 최대 1번). `[..]`는 가독성을 위해 유지
 
-### 2-3. 실제 파일 읽기 ⬜ ← 다음 시작점
+### 2-3. 실제 파일 읽기 ✅
 
 | | 내용 |
 |---|---|
@@ -101,11 +101,15 @@ queued ──► running ──► succeeded
 | **기능** | 경로가 입력 디렉터리 밖으로 벗어나지 않는지 검사 → `tokio::fs::File`로 청크를 읽어 `feed` → `finish` |
 | **출력** | `Stats` / 오류 (파일 없음, 경로 위반, `InvalidUtf8`, `LineTooLong`) |
 
-- [ ] 경로 검증 (`../` 차단). 3주차 `POST /jobs`의 400 응답으로 이어짐
-- [ ] 실습용 청크 지연 옵션 (작은 파일은 너무 빨리 끝나므로)
-- [ ] 입력 파일과 디렉터리 mount는 루트 [`PLAN.md`](../PLAN.md) 참고
+결정: 입력 디렉터리 `backend/fixtures` → 컨테이너 `/data/input`(read-only, `INPUT_DIR`), 청크 64KB, 행 길이 한도 64KB
 
-### 2-4. 관찰 실험 ⬜
+- [x] 준비: tokio `fs`·`io-util` feature, compose mount, `backend/fixtures/sample.log`(12행, `ERROR` 3행, 824바이트), `AnalyzeFileError`, 뼈대, 테스트 7개
+- [x] `resolve_input_path`: 경로 검증 (일반 이름만 허용 — `..`, 절대 경로, `.`, 빈 문자열 거절). 3주차 `POST /jobs`의 400 응답으로 이어짐
+- [x] `analyze_file`: 버퍼 하나를 재사용하며 청크 단위로 읽어 `feed` → `finish` (테스트 24개 통과)
+- [x] 개념 정리: 허용 목록 vs 거절 목록, `Path::join`의 절대 경로 규칙, 부분 읽기(`n == 0`만 파일 끝), 메모리 = 청크 + 행 한도 (파일 크기와 무관)
+- 입력 파일과 디렉터리 mount는 루트 [`PLAN.md`](../PLAN.md) 참고
+
+### 2-4. 관찰 실험 ⬜ ← 다음 시작점
 
 | | 내용 |
 |---|---|
@@ -113,6 +117,7 @@ queued ──► running ──► succeeded
 | **기능** | 분석 중 await 전후의 thread ID 기록, 동시에 `/health` 호출 |
 | **출력** | 집계 JSON, trace 로그 |
 
+- [ ] 실습용 청크 지연 옵션 (작은 파일은 너무 빨리 끝나므로, 2-3에서 이동)
 - [ ] 여러 요청을 동시에 실행하며 worker thread ID 변화 관찰
 - [ ] `tokio::fs`가 내부적으로 blocking pool을 쓰는 것 확인
 - [ ] 긴 동기 계산을 async 안에서 돌리면 worker가 막히는 것 재현 → `spawn_blocking` 등과 비교

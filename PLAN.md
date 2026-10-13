@@ -32,7 +32,7 @@
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 2주차 2-3 (실제 파일 읽기) → [`backend/PLAN.md`](backend/PLAN.md) 2주차
+**다음 시작점:** 2주차 2-4 (관찰 실험) → [`backend/PLAN.md`](backend/PLAN.md) 2주차
 
 ---
 
@@ -78,10 +78,10 @@
 - [x] DB 초기화: 스택을 내린 뒤 `mysql-data/` 삭제
 - [x] `depends_on`은 compose가 띄울 때만 순서를 보장 → 앱 쪽에서 `connect_lazy`로 보완 (`up --no-deps backend`로 재현)
 
-### 입력 파일 (2주차) ⬜
+### 입력 파일 (2주차) 🔶
 
-- [ ] `fixtures/`에 작은 합성 로그 샘플 (실제 업무 로그는 저장소에 넣지 않음)
-- [ ] 입력 디렉터리를 backend에 **read-only bind mount**
+- [x] `backend/fixtures/`에 작은 합성 로그 샘플 (실제 업무 로그는 저장소에 넣지 않음)
+- [x] 입력 디렉터리를 backend에 **read-only bind mount** (`./backend/fixtures` → `/data/input`, `INPUT_DIR`)
 - [ ] `.dockerignore`에도 같은 입력 경계 적용
 
 ### 정상 종료 연동 (10주차) ⬜
@@ -101,7 +101,7 @@
 ### 통합 검증 (12주차) ⬜
 
 - [ ] 실행 수 · DB pool · CPU 자원 한도를 바꿔 가며 관찰
-- [ ] 정상 · 포화 · 취소 · DB 장애 · 재시작 · 종료 통합 시나리오, 재현 스크립트(`scripts/`)
+- [ ] 정상 · 포화 · 취소 · DB 장애 · 재시작 · 종료 통합 시나리오, 재현 스크립트(`backend/scripts/`)
 - [ ] README 완성
 
 **완료 기준:** 원인과 결과를 Job trace, DB 레코드, HTTP 응답으로 함께 설명합니다.
