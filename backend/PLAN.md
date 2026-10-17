@@ -16,12 +16,13 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/main.rs` | 설정, pool 생성, 서버 시작 (이후 종료 연결) | ✅ |
 | `src/api.rs` | Router, handler, extractor | ✅ |
 | `src/probe.rs` | `Probe<F>`: poll 관찰용 Future wrapper | ✅ |
+| `src/clock.rs` | 서비스 시각 기준(KST): `now_kst`, `with_kst_offset` | ✅ 3주차 |
 | `src/analyzer.rs` | 파일 읽기와 통계 계산 | 🔶 |
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001 |
-| `src/model.rs` | 요청, 응답, Job 상태 타입 | ⬜ 3주차 |
-| `src/repository.rs` | SQL 접근 | ⬜ 3주차 |
-| `src/error.rs` | 서비스 오류 → HTTP 응답 | ⬜ 3주차 |
+| `src/model.rs` | 요청, 응답, Job 상태 타입 | 🔶 3주차 |
+| `src/repository.rs` | SQL 접근 | 🔶 3주차 |
+| `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
 | `src/manager.rs` | 접수, 대기열, task 추적 | ⬜ 4주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
@@ -148,22 +149,60 @@ queued ──► running ──► succeeded
 
 ---
 
-## 3주차 — 접수와 조회 API ⬜ ← 다음 시작점
+## 3주차 — 접수와 조회 API 🔶 ← 지금 단계
 
 **목표:** `POST /jobs`가 Queued 레코드를 commit한 뒤에 202를 반환합니다. `GET /jobs/{id}`로 저장된 상태를 조회합니다.
 
-**의미:** 가장 중요한 **저장 경계**를 처음 구현합니다. "응답했다 = 서비스가 책임지기 시작했다"를 DB commit으로 보장합니다.
+**의미:** 가장 중요한 **저장 경계**를 처음 구현합니다. "응답했다 = 서비스가 책임지기 시작했다"를 DB commit으로 보장합니다. 이번 주에는 실행하지 않으므로 상태는 계속 `queued`입니다.
 
 | API | 입력 | 기능 | 출력 |
 |---|---|---|---|
-| `POST /jobs` | JSON `{"file": "sample.log", "contains": "ERROR"}` | 검증(경로, 빈 문자열) → `INSERT ... status='queued'` → commit 확인 | **202** `{"job_id":"job-1","status":"queued"}` / 400 / 503 |
-| `GET /jobs/{id}` | `job-1` | DB에서 현재 스냅샷 조회 | **200** `{job_id, status, bytes_read, lines_scanned, matching_lines, updated_at, ...}` / 404 |
+| `POST /jobs` | JSON `{"file": "sample.log", "contains": "ERROR"}` | 검증 → `begin` → `INSERT ... 'queued'` → **`commit` 확인** | **202** `{"job_id":"job-1","status":"queued"}` / 400 / 503 |
+| `GET /jobs/{id}` | `job-1` | DB에서 현재 스냅샷 조회 | **200** `{job_id, status, file, contains, progress, created_at, started_at, finished_at, updated_at, cancel_requested, error_code}` / 400 / 404 |
 
-- [ ] `model.rs`, `repository.rs`, `error.rs` 추가
-- [ ] 시간은 앱이 UTC로 명시해서 넣음 (`created_at`, `updated_at`). sqlx 세션은 `time_zone='+00:00'`
-- [ ] `job-{id}` ↔ 내부 `BIGINT UNSIGNED` id 변환
-- [ ] backend를 재시작해도 조회되는지 확인
-- [ ] pool 대기와 SQL timeout 관찰
+결정: 런타임 `query`/`query_as`, 명시적 `begin`/`commit`, 접수 시에는 경로 **형식만** 검사(파일 존재는 실행 때 `input_missing`)
+
+**시각은 KST로 저장한다** (3주차에 UTC에서 변경. 지금은 시간 변환이 학습 핵심이 아니므로 DB를 직접 볼 때 헷갈리지 않게 한다):
+- 현재 시각은 `clock::now_kst()` 하나만 쓴다 (밀리초까지). `Utc::now()`, `Local::now()`를 DB에 넣지 않는다.
+- DB와는 `NaiveDateTime`(값은 KST)으로만 주고받는다. sqlx 세션 `time_zone='+09:00'`에서는 `DateTime<Utc>`가 9시간 어긋난다 (sqlx 문서 경고).
+- sqlx 세션(`main.rs`)과 MySQL 서버(`compose.yaml`의 `--default-time-zone=+09:00`) 모두 `+09:00`. `NOW()`도 KST.
+- API 응답은 KST 값에 `+09:00`을 붙인다: `2026-10-17T11:00:00.123+09:00`
+- `0001` migration 주석의 "UTC로 저장"은 이 결정 이전의 것이다. 적용된 migration은 checksum 때문에 고치지 않는다.
+- 다른 시간대의 사용자·서버가 생기면 다시 검토한다.
+
+오류 응답은 모두 `{"error": code}` (`error.rs`):
+
+| code | 상태 | 언제 |
+|---|---|---|
+| `invalid_json` | 400 | 본문이 JSON이 아니거나 필드 누락·타입 틀림 |
+| `invalid_path`, `empty_pattern`, `pattern_has_newline`, `field_too_long` | 400 | 요청 검증 실패 |
+| `invalid_job_id` | 400 | `job-42` 형식이 아님 |
+| `job_not_found` | 404 | 없는 id |
+| `database_unavailable` | 503 | 연결·pool 대기 timeout·쿼리·commit 실패 (202를 주지 않음) |
+| `internal_error` | 500 | DB의 status가 모르는 값 |
+
+### 3-1. 타입과 검증 (`model.rs`)
+- [x] 준비: `JobStatus`, `JobId`, `CreateJobRequest`, `JobAccepted`, `JobView`, `error.rs`(`ApiError` + `IntoResponse`), 테스트 7개
+- [ ] `JobStatus::as_str`, `parse` — DB `CHECK` 제약과 같은 문자열
+- [ ] `JobId::to_external`, `parse_external` — 같은 Job을 가리키는 표기는 하나만 (`job-042`, `job-+42` 거절)
+- [ ] `CreateJobRequest::validate` — 경로 형식, 빈 검색어, `'\n'` 포함, 255**자** 초과
+- [x] `clock.rs`(KST 기준), DB 시각 타입 `NaiveDateTime`, 응답 시각 `DateTime<FixedOffset>`, 테스트 3개
+
+### 3-2. SQL (`repository.rs`)
+- [x] 준비: `JobRow`(`FromRow`), `NewJob`, 함수 시그니처, chrono feature
+- [ ] `insert_queued`: `begin` → `INSERT` → `last_insert_id` → `commit`
+- [ ] `get_job`: `query_as` + `fetch_optional`
+
+### 3-3. handler (`api.rs`)
+- [x] 준비: `/jobs`, `/jobs/{id}` router, `job_view`(행 → 응답), `JsonRejection`을 `invalid_json`으로 받는 자리
+- [ ] `create_job`, `read_job`
+
+### 3-4. 실험 (직접 Docker)
+- [ ] 접수 → 조회 → backend 재시작(`docker compose restart backend`) → 다시 조회: 기록이 남는가
+- [ ] MySQL 정지 중 접수 → 503 `database_unavailable`, `jobs`에 행이 생기지 않았는가
+- [ ] `/debug/slow`로 pool(크기 1) 점유 중 접수 → 약 3초 후 503
+- [ ] `begin`·`INSERT`·`commit`을 `Probe`로 감싸 각 await가 무엇을 기다리는지 관찰
+- [ ] mysql CLI에서 `SELECT created_at, NOW()`: 저장된 `created_at`과 `NOW()`가 모두 KST인지 (MySQL 재시작 후 `@@global.time_zone` = `+09:00`)
 
 **완료 기준:** 저장 경계가 명확하고 DB 오류를 성공으로 보고하지 않습니다. query와 transaction이 기다리는 동안 연결과 요청 데이터의 소유자를 설명할 수 있습니다.
 
@@ -284,10 +323,10 @@ queued ──► running ──► succeeded
 
 | 항목 | 언제 |
 |---|---|
-| `'\n'`이 들어간 검색 문자열은 어떤 행에도 매칭되지 않음 → `new()`에서 거절할지 (`POST /jobs` 400과 연결) | 3주차 |
+| `'\n'`이 들어간 검색 문자열 → `POST /jobs`에서 `pattern_has_newline`(400)으로 거절. `/debug/analyze`와 `LineAnalyzer::new`는 그대로 | 3주차에서 처리 |
 | `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후. 2-4는 작은 파일만 사용) | 필요할 때 |
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
 | `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차 |
 | 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
-| handler 응답 형식 통일 (`Query` 추출 실패는 axum의 text/plain 400) | 3주차 `error.rs` |
+| handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |

@@ -50,6 +50,7 @@
 | **transaction은 짧게** | 파일 분석이나 큐 대기를 transaction 안에 넣지 않습니다. |
 | **로그 원문은 DB·로그에 넣지 않음** | DB에는 `input_key`(경로)만, 오류에는 기계용 코드만 저장합니다. |
 | **첫 완성본은 단일 backend 인스턴스** | 다중 replica의 claim/lease는 후속 범위입니다. |
+| **시각은 KST로 저장** | 현재 시각은 `clock::now_kst()`만 쓰고, DB와는 시간대 없는 KST 값으로 주고받습니다. sqlx 세션과 MySQL 서버도 `+09:00`. (3주차 결정, [`backend/PLAN.md`](backend/PLAN.md) 3주차) |
 
 ## 4. 작업 방식
 

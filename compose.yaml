@@ -17,6 +17,9 @@ services:
     # 초기화하려면 스택을 내린 뒤 mysql-data/ 디렉터리를 지운다. (git에는 포함하지 않는다)
     volumes:
       - ./mysql-data:/var/lib/mysql
+    # 서비스 시각 기준은 KST (backend/src/clock.rs). mysql CLI 등 모든 세션의 NOW()가 KST가 되게 한다.
+    # DATETIME 컬럼 값에는 영향이 없다 (DATETIME은 넣은 값을 그대로 저장한다).
+    command: ["--default-time-zone=+09:00"]
     healthcheck:
       # $$는 compose 치환을 건너뛰고 컨테이너 안의 환경 변수를 쓰게 한다.
       # 변수 확장은 셸이 하므로 CMD가 아니라 CMD-SHELL이어야 한다.

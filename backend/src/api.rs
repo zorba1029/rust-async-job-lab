@@ -1,9 +1,9 @@
 // HTTP Router와 handler.
 
 use axum::{
-    extract::{FromRef, Query, State},
+    extract::{rejection::JsonRejection, FromRef, Path, Query, State},
     http::StatusCode,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,10 @@ use std::time::Duration;
 
 use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
 use crate::probe::Probe;
+use crate::clock::with_kst_offset;
+use crate::error::ApiError;
+use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
+use crate::repository::{self, JobRow};
 
 /// handler들이 공유하는 상태. Router에 한 번 넣으면 요청마다 clone되어 전달된다.
 #[derive(Clone)]
@@ -37,6 +41,8 @@ pub fn router(state: AppState) -> Router {
         .route("/debug/analyze", get(debug_analyze))
         .route("/debug/block", get(debug_block))
         .route("/debug/block_offload", get(debug_block_offload))
+        .route("/jobs", post(create_job))
+        .route("/jobs/{id}", get(read_job))
         .with_state(state)
 }
 
@@ -182,13 +188,14 @@ struct ErrorBody {
     error: &'static str,
 }
 
-type ApiError = (StatusCode, Json<ErrorBody>);
+/// 2-4 디버그 endpoint 전용 오류 응답. Job API는 crate::error::ApiError를 쓴다.
+type DebugError = (StatusCode, Json<ErrorBody>);
 
 async fn debug_analyze(
     State(state): State<AppState>,
     Query(query): Query<AnalyzeQuery>,
-) -> Result<Json<Stats>, ApiError> {
-    // 경로 검증 → 옵션 구성 → 분석. 오류는 map_err로 그 자리에서 ApiError로 바꾸고 ?로 반환한다.
+) -> Result<Json<Stats>, DebugError> {
+    // 경로 검증 → 옵션 구성 → 분석. 오류는 map_err로 그 자리에서 DebugError로 바꾸고 ?로 반환한다.
     // ?로 일찍 반환하면 아래 END 로그는 찍히지 않는다 (오류 요청은 BEGIN만 남는다).
     // 관찰(2-4): 분석 중 file.open/file.read는 매번 Pending → blocking pool이 깨움 → 다른 worker에서
     //   Ready가 되기도 한다. 그래서 BEGIN과 END의 thread가 다를 수 있다.
@@ -234,7 +241,7 @@ async fn debug_analyze(
 }
 
 /// AnalyzeFileError를 HTTP 상태와 {"error": code} 본문으로 바꾼다.
-fn error_response(err: &AnalyzeFileError) -> ApiError {
+fn error_response(err: &AnalyzeFileError) -> DebugError {
     //   invalid_path, empty_pattern       → 400 BAD_REQUEST        (요청이 잘못됨)
     //   input_missing                     → 404 NOT_FOUND
     //   invalid_utf8, line_too_long       → 422 UNPROCESSABLE_ENTITY (파일은 있지만 내용이 규칙에 어긋남)
@@ -325,4 +332,69 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
                 e, delay_ms, handler_thread_id);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3주차: 접수와 조회
+// ---------------------------------------------------------------------------
+
+/// POST /jobs {"file": "sample.log", "contains": "ERROR"}
+/// 202는 Queued 레코드가 commit된 뒤에만 반환한다 (계획서 §3, §6).
+async fn create_job(
+    State(pool): State<MySqlPool>,
+    // Json<T>를 바로 받으면 본문이 잘못됐을 때 axum이 text/plain으로 거절한다.
+    // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
+    payload: Result<Json<CreateJobRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
+    // TODO:
+    // 1. payload가 Err면 ApiError::InvalidJson. (rejection 내용은 println!으로 서버 로그에만 남겨도 좋다)
+    // 2. req.validate()?
+    // 3. repository::NewJob을 만든다.
+    //    - input_key: 요청의 file 그대로 (검증된 상대 경로. 실제 경로로 바꾸는 것은 실행할 때)
+    //    - timeout_ms: crate::model::DEFAULT_JOB_TIMEOUT_MS
+    //    - now: crate::clock::now_kst()   (KST. Utc::now()나 Local::now()를 쓰지 않는다)
+    // 4. let id = repository::insert_queued(&pool, &new_job).await?;   // From<sqlx::Error> → 503
+    // 5. Ok((StatusCode::ACCEPTED, Json(JobAccepted { job_id: id.to_external(), status: JobStatus::Queued })))
+    //
+    // 생각해 볼 것:
+    // - 4번이 Err면 클라이언트는 503을 받는다. 그런데 INSERT와 commit은 서버에서 성공했고
+    //   그 응답만 네트워크에서 사라졌다면? DB에는 Job이 있는데 클라이언트는 실패로 안다. (8주차 주제)
+    // - 4번을 기다리는 동안 이 요청의 데이터(req, new_job)는 누가 소유하고 있나?
+    let _ = (pool, payload);
+    todo!("create_job")
+}
+
+/// GET /jobs/{id}   예: /jobs/job-1
+async fn read_job(
+    State(pool): State<MySqlPool>,
+    Path(id): Path<String>,
+) -> Result<Json<JobView>, ApiError> {
+    // TODO:
+    // 1. JobId::parse_external(&id) → None이면 ApiError::InvalidJobId
+    // 2. repository::get_job(&pool, job_id).await? → None이면 ApiError::JobNotFound
+    // 3. job_view(row)로 응답 본문을 만든다.
+    let _ = (pool, id);
+    todo!("read_job")
+}
+
+/// DB 행 → 응답 본문. status 문자열이 모르는 값이면 CorruptRow(500).
+fn job_view(row: JobRow) -> Result<JobView, ApiError> {
+    let status = JobStatus::parse(&row.status).ok_or(ApiError::CorruptRow)?;
+    Ok(JobView {
+        job_id: JobId(row.id).to_external(),
+        status,
+        file: row.input_key,
+        contains: row.contains,
+        progress: Stats {
+            bytes_read: row.bytes_read,
+            lines_scanned: row.lines_scanned,
+            matching_lines: row.matching_lines,
+        },
+        created_at: with_kst_offset(row.created_at),
+        started_at: row.started_at.map(with_kst_offset),
+        finished_at: row.finished_at.map(with_kst_offset),
+        updated_at: with_kst_offset(row.updated_at),
+        cancel_requested: row.cancel_requested,
+        error_code: row.error_code,
+    })
 }
