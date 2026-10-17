@@ -1,9 +1,10 @@
 // 요청, 응답, Job 상태 타입 (계획서 §14 model.rs).
 
+use std::path::Path;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use crate::analyzer::Stats;
+use crate::analyzer::{Stats, resolve_input_path};
 use crate::error::ApiError;
 
 /// 접수 시점에 jobs.timeout_ms에 저장하는 실행 예산. 서버 설정이 바뀌어도 이미 접수된 Job의 의미는 그대로다.
@@ -27,6 +28,8 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
+    /// 모든 상태. 지금은 테스트에서 as_str/parse가 서로 맞는지 확인하는 데만 쓴다.
+    #[allow(dead_code)]
     pub const ALL: [JobStatus; 7] = [
         JobStatus::Queued,
         JobStatus::Running,
@@ -39,16 +42,31 @@ impl JobStatus {
 
     /// DB의 jobs.status 값. 0001 migration의 chk_jobs_status와 같은 문자열이어야 한다.
     pub fn as_str(self) -> &'static str {
-        // TODO: variant마다 문자열을 돌려준다.
-        //   'queued', 'running', 'cancelling', 'succeeded', 'failed', 'cancelled', 'timed_out'
-        todo!("JobStatus::as_str")
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Cancelling => "cancelling",
+            JobStatus::Succeeded => "succeeded",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+            JobStatus::TimedOut => "timed_out",
+        }
     }
 
     /// DB에서 읽은 문자열 → JobStatus. 모르는 값이면 None.
     pub fn parse(s: &str) -> Option<JobStatus> {
-        // TODO: as_str의 반대. 두 함수가 같은 표를 쓰도록 ALL과 as_str을 이용하면 한쪽만 고치는 실수를 막을 수 있다.
-        let _ = s;
-        todo!("JobStatus::parse")
+        // as_str과 표가 두 벌이다. 한쪽만 고치면 status_round_trips_and_rejects_unknown 테스트가 잡는다.
+        // (표를 하나로 두려면: JobStatus::ALL.into_iter().find(|st| st.as_str() == s))
+        match s {
+            "queued" => Some(JobStatus::Queued),
+            "running" => Some(JobStatus::Running),
+            "cancelling" => Some(JobStatus::Cancelling),
+            "succeeded" => Some(JobStatus::Succeeded),
+            "failed" => Some(JobStatus::Failed),
+            "cancelled" => Some(JobStatus::Cancelled),
+            "timed_out" => Some(JobStatus::TimedOut),
+            _ => None,
+        }
     }
 }
 
@@ -62,23 +80,17 @@ pub struct JobId(pub u64);
 
 impl JobId {
     pub fn to_external(self) -> String {
-        // TODO: "job-{id}"
-        todo!("JobId::to_external")
+        format!("job-{}", self.0)
     }
 
     /// "job-42" → Some(JobId(42)). 형식이 다르면 None.
     pub fn parse_external(s: &str) -> Option<JobId> {
-        // TODO:
-        // 1. "job-" 접두사를 떼어 낸다. (str::strip_prefix)
-        // 2. 나머지를 u64로 파싱한다.
-        // 3. 같은 Job을 가리키는 표기는 하나만 허용한다. 아래 테스트를 보자.
-        //
-        // 생각해 볼 것:
-        // - "042".parse::<u64>()와 "+42".parse::<u64>()는 무엇을 반환할까?
-        //   그대로 허용하면 "job-42", "job-042", "job-+42"가 모두 같은 Job이 된다. 왜 문제가 될 수 있나?
-        // - 파싱한 값을 다시 to_external로 바꿨을 때 입력과 같은지 비교하면 무엇이 해결되나?
-        let _ = s;
-        todo!("JobId::parse_external")
+        // "042"와 "+42"도 u64::from_str은 42로 읽는다. 그대로 허용하면 같은 Job이 여러 표기로 흩어진다
+        // (로그 검색, 캐시 키). 다시 to_external로 바꿔 입력과 같을 때만 받아 표기를 하나로 고정한다.
+        let rest_part = s.strip_prefix("job-")?;
+        let id = rest_part.parse::<u64>().ok()?;
+        let job_id = JobId(id);
+        (job_id.to_external() == s).then_some(job_id)
     }
 }
 
@@ -96,15 +108,26 @@ pub struct CreateJobRequest {
 impl CreateJobRequest {
     /// DB에 넣기 전에 요청을 검사한다. 파일이 실제로 있는지는 보지 않는다 (실행할 때 input_missing).
     pub fn validate(&self) -> Result<(), ApiError> {
-        // TODO:
-        // 1. file: crate::analyzer::resolve_input_path로 형식만 검사한다. 실패하면 ApiError::InvalidPath
-        //    (input_dir은 형식 검사에 영향이 없으므로 아무 경로나 넘겨도 된다. 예: Path::new("/"))
-        // 2. contains가 비어 있으면 ApiError::EmptyPattern
-        // 3. contains에 '\n'이 있으면 ApiError::PatternHasNewline
-        //    (행은 '\n'으로 잘리므로 이런 검색어는 어떤 행에도 매칭되지 않는다 — 2주차 남은 질문)
-        // 4. 길이가 jobs 컬럼(VARCHAR(255))을 넘으면 ApiError::FieldTooLong
-        //    VARCHAR(255)의 255는 바이트가 아니라 "문자" 수다. String::len()과 chars().count() 중 무엇을 써야 할까?
-        todo!("CreateJobRequest::validate")
+        // - file: 형식만 검사한다. 검사 대상은 resolve_input_path의 두 번째 인자(input_key)이고,
+        //   첫 번째 인자(기준 디렉터리)는 결과 경로에만 쓰이므로 아무 경로나 넘긴다.
+        // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
+        // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
+        //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
+        resolve_input_path(Path::new("/"), &self.file)
+            .map_err(|_| ApiError::InvalidPath)?;
+
+        if self.contains.is_empty() {
+            return Err(ApiError::EmptyPattern);
+        }
+        
+        if self.contains.contains('\n') {
+            return Err(ApiError::PatternHasNewline);
+        }
+        
+        if self.file.chars().count() > 255 || self.contains.chars().count() > 255 {
+            return Err(ApiError::FieldTooLong);
+        }
+        Ok(())
     }
 }
 

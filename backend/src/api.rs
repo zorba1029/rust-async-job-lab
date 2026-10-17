@@ -11,12 +11,16 @@ use sqlx::MySqlPool;
 use std::{path::PathBuf, rc::Rc, time::Instant};
 use std::time::Duration;
 
-use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
+use crate::{
+    analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats}, 
+    clock, 
+    model::DEFAULT_JOB_TIMEOUT_MS
+};
 use crate::probe::Probe;
 use crate::clock::with_kst_offset;
 use crate::error::ApiError;
 use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
-use crate::repository::{self, JobRow};
+use crate::repository::{self, JobRow, NewJob};
 
 /// handler들이 공유하는 상태. Router에 한 번 넣으면 요청마다 clone되어 전달된다.
 #[derive(Clone)]
@@ -346,22 +350,35 @@ async fn create_job(
     // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
     payload: Result<Json<CreateJobRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<JobAccepted>), ApiError> {
-    // TODO:
-    // 1. payload가 Err면 ApiError::InvalidJson. (rejection 내용은 println!으로 서버 로그에만 남겨도 좋다)
-    // 2. req.validate()?
-    // 3. repository::NewJob을 만든다.
-    //    - input_key: 요청의 file 그대로 (검증된 상대 경로. 실제 경로로 바꾸는 것은 실행할 때)
-    //    - timeout_ms: crate::model::DEFAULT_JOB_TIMEOUT_MS
-    //    - now: crate::clock::now_kst()   (KST. Utc::now()나 Local::now()를 쓰지 않는다)
-    // 4. let id = repository::insert_queued(&pool, &new_job).await?;   // From<sqlx::Error> → 503
-    // 5. Ok((StatusCode::ACCEPTED, Json(JobAccepted { job_id: id.to_external(), status: JobStatus::Queued })))
-    //
-    // 생각해 볼 것:
-    // - 4번이 Err면 클라이언트는 503을 받는다. 그런데 INSERT와 commit은 서버에서 성공했고
-    //   그 응답만 네트워크에서 사라졌다면? DB에는 Job이 있는데 클라이언트는 실패로 안다. (8주차 주제)
-    // - 4번을 기다리는 동안 이 요청의 데이터(req, new_job)는 누가 소유하고 있나?
-    let _ = (pool, payload);
-    todo!("create_job")
+    // 저장 경계: insert_queued가 Ok(commit 완료)일 때만 202. sqlx 오류는 From으로 503이 된다.
+    // - 503이라도 DB에 없다고 단정할 수 없다: commit은 성공했는데 그 응답만 유실되면 Job은 있다 (8주차).
+    // - 503은 DB 다운만 뜻하지 않는다. SQL 오타(1064)도 503으로 보이므로 서버 로그의 원인을 먼저 본다.
+    // - 소유: req와 new_job은 .await를 넘어 살아 있으므로 handler Future 상태에 저장된다.
+    //   new_job은 req의 문자열을 빌리므로(&str) req보다 오래 살 수 없다. 이 Future는 worker를 옮겨 다니므로 Send다.
+    // - 같은 요청을 다시 보내면 새 Job이 생긴다. 재시도와 새 요청을 구분하려면 idempotency key가 필요하다 (후속).
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            println!("create_job: invalid JSON: {rejection}");
+            return Err(ApiError::InvalidJson);
+        }
+    };
+    
+    req.validate()?;
+
+    let new_job = NewJob {
+        input_key: &req.file,
+        contains: &req.contains,
+        timeout_ms: DEFAULT_JOB_TIMEOUT_MS,
+        now: clock::now_kst(),
+    };
+
+    let ret_job = repository::insert_queued(&pool, &new_job).await?;
+
+    Ok((StatusCode::ACCEPTED, Json(JobAccepted {
+        job_id: ret_job.to_external(),
+        status: JobStatus::Queued,
+    })))
 }
 
 /// GET /jobs/{id}   예: /jobs/job-1
@@ -369,12 +386,25 @@ async fn read_job(
     State(pool): State<MySqlPool>,
     Path(id): Path<String>,
 ) -> Result<Json<JobView>, ApiError> {
-    // TODO:
-    // 1. JobId::parse_external(&id) → None이면 ApiError::InvalidJobId
-    // 2. repository::get_job(&pool, job_id).await? → None이면 ApiError::JobNotFound
-    // 3. job_view(row)로 응답 본문을 만든다.
-    let _ = (pool, id);
-    todo!("read_job")
+    // 형식이 틀린 id는 DB에 가기 전에 400, 형식은 맞지만 없는 id는 DB 조회 후 404.
+    // 응답은 DB 스냅샷이다. 메모리가 아니라 DB에서 읽으므로 backend를 재시작해도 같은 결과다 (3-4 실험 1).
+    let job_id = match JobId::parse_external(&id) {
+        Some(job_id) => job_id,
+        None => return Err(ApiError::InvalidJobId)
+    };
+
+    // --let fetched_job = match repository::get_job(&pool, job_id).await.unwrap() {
+    // let fetched_job = match repository::get_job(&pool, job_id).await? {
+    //     Some(job_row) => job_row,
+    //     None => return Err(ApiError::JobNotFound)
+    // };
+    let fetched_job = repository::get_job(&pool, job_id)
+        .await?
+        .ok_or(ApiError::JobNotFound)?;
+
+    let job_view = job_view(fetched_job)?;
+    
+    Ok(Json(job_view))
 }
 
 /// DB 행 → 응답 본문. status 문자열이 모르는 값이면 CorruptRow(500).

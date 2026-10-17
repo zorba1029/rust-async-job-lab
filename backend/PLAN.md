@@ -20,8 +20,8 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/analyzer.rs` | 파일 읽기와 통계 계산 | 🔶 |
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001 |
-| `src/model.rs` | 요청, 응답, Job 상태 타입 | 🔶 3주차 |
-| `src/repository.rs` | SQL 접근 | 🔶 3주차 |
+| `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
+| `src/repository.rs` | SQL 접근 | ✅ 3주차 |
 | `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
 | `src/manager.rs` | 접수, 대기열, task 추적 | ⬜ 4주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
@@ -149,7 +149,7 @@ queued ──► running ──► succeeded
 
 ---
 
-## 3주차 — 접수와 조회 API 🔶 ← 지금 단계
+## 3주차 — 접수와 조회 API ✅
 
 **목표:** `POST /jobs`가 Queued 레코드를 commit한 뒤에 202를 반환합니다. `GET /jobs/{id}`로 저장된 상태를 조회합니다.
 
@@ -183,32 +183,40 @@ queued ──► running ──► succeeded
 
 ### 3-1. 타입과 검증 (`model.rs`)
 - [x] 준비: `JobStatus`, `JobId`, `CreateJobRequest`, `JobAccepted`, `JobView`, `error.rs`(`ApiError` + `IntoResponse`), 테스트 7개
-- [ ] `JobStatus::as_str`, `parse` — DB `CHECK` 제약과 같은 문자열
-- [ ] `JobId::to_external`, `parse_external` — 같은 Job을 가리키는 표기는 하나만 (`job-042`, `job-+42` 거절)
-- [ ] `CreateJobRequest::validate` — 경로 형식, 빈 검색어, `'\n'` 포함, 255**자** 초과
+- [x] `JobStatus::as_str`, `parse` — DB `CHECK` 제약과 같은 문자열
+- [x] `JobId::to_external`, `parse_external` — 같은 Job을 가리키는 표기는 하나만 (`job-042`, `job-+42` 거절)
+- [x] `CreateJobRequest::validate` — 경로 형식, 빈 검색어, `'\n'` 포함, 255**자** 초과
 - [x] `clock.rs`(KST 기준), DB 시각 타입 `NaiveDateTime`, 응답 시각 `DateTime<FixedOffset>`, 테스트 3개
 
 ### 3-2. SQL (`repository.rs`)
 - [x] 준비: `JobRow`(`FromRow`), `NewJob`, 함수 시그니처, chrono feature
-- [ ] `insert_queued`: `begin` → `INSERT` → `last_insert_id` → `commit`
-- [ ] `get_job`: `query_as` + `fetch_optional`
+- [x] `insert_queued`: `begin` → `INSERT` → `last_insert_id` → `commit`
+- [x] `get_job`: `query_as` + `fetch_optional`
 
 ### 3-3. handler (`api.rs`)
 - [x] 준비: `/jobs`, `/jobs/{id}` router, `job_view`(행 → 응답), `JsonRejection`을 `invalid_json`으로 받는 자리
-- [ ] `create_job`, `read_job`
+- [x] `create_job`, `read_job`
 
 ### 3-4. 실험 (직접 Docker)
-- [ ] 접수 → 조회 → backend 재시작(`docker compose restart backend`) → 다시 조회: 기록이 남는가
-- [ ] MySQL 정지 중 접수 → 503 `database_unavailable`, `jobs`에 행이 생기지 않았는가
-- [ ] `/debug/slow`로 pool(크기 1) 점유 중 접수 → 약 3초 후 503
-- [ ] `begin`·`INSERT`·`commit`을 `Probe`로 감싸 각 await가 무엇을 기다리는지 관찰
-- [ ] mysql CLI에서 `SELECT created_at, NOW()`: 저장된 `created_at`과 `NOW()`가 모두 KST인지 (MySQL 재시작 후 `@@global.time_zone` = `+09:00`)
+
+| # | 실험 | 결과 |
+|---|---|---|
+| 1 | 접수 → `restart backend` → 조회 | ✅ 같은 내용 (밀리초까지). 상태의 기준은 메모리가 아니라 DB |
+| 2 | MySQL 정지 중 접수 | ✅ 503 `database_unavailable`, 행 생기지 않음 (로그 원인과 응답 시간은 기록 안 함) |
+| 3 | `/debug/slow`로 pool(크기 1) 점유 중 접수 | ✅ 503, 3.008초 (`PoolTimedOut`), 행 생기지 않음 |
+| 4 | `begin`·`INSERT`·`commit`을 `Probe`로 | ✅ 정상: begin 3ms / insert 16ms / commit 6ms, 총 36ms. 포화: `tx.begin`만 3,005ms 후 Ready(값은 Err), insert·commit은 실행 안 됨 |
+| 5 | 저장된 시각 | ✅ HTTP `date` 13:51:11 GMT = DB `created_at` 22:51:11.208 = API `22:51:11.208+09:00`. `NOW()`도 KST |
+
+- 실패한 접수는 `AUTO_INCREMENT` 번호를 쓰지 않았다 (INSERT를 보내기 전에 실패). 다음 접수가 `job-3`. rollback된 INSERT는 번호를 쓰므로 id에 빈 번호가 생길 수 있다.
+- SQL 오타(괄호 누락, 1064)도 클라이언트에게는 503 `database_unavailable`로 보였다. 503이면 서버 로그의 원인부터 본다.
+- 같은 요청을 다시 보내면 새 Job이 생긴다 (재시도와 구분 불가 → idempotency key는 후속).
+- `/jobs/{id}`에 POST하면 axum router가 405(`allow: GET,HEAD`, 본문 없음)로 거절한다. handler와 `error.rs`를 거치지 않는다.
 
 **완료 기준:** 저장 경계가 명확하고 DB 오류를 성공으로 보고하지 않습니다. query와 transaction이 기다리는 동안 연결과 요청 데이터의 소유자를 설명할 수 있습니다.
 
 ---
 
-## 4주차 — Job Manager와 실행 ⬜
+## 4주차 — Job Manager와 실행 ⬜ ← 다음 시작점
 
 **목표:** Manager와 Job task를 분리합니다. Queued를 골라 Running으로 바꾸고 분석한 뒤, 결과와 Succeeded를 같은 transaction으로 저장합니다.
 
@@ -326,6 +334,9 @@ queued ──► running ──► succeeded
 | `'\n'`이 들어간 검색 문자열 → `POST /jobs`에서 `pattern_has_newline`(400)으로 거절. `/debug/analyze`와 `LineAnalyzer::new`는 그대로 | 3주차에서 처리 |
 | `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후. 2-4는 작은 파일만 사용) | 필요할 때 |
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
+| `insert_queued`의 `Probe`(tx.begin/insert/commit) — 관찰용으로 남겨 둠. 로그가 많아지면 제거 | 필요할 때 |
+| 404·405 같은 router 단계 응답은 `{"error": ...}` 형식이 아님 → fallback으로 통일할지 | 필요할 때 |
+| 실험 2(MySQL 정지 중 접수)의 오류 원인(DNS 실패/연결 거부)과 응답 시간 기록 | 8주차 DB 장애 때 |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
 | `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차 |
 | 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
