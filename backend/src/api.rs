@@ -298,7 +298,7 @@ async fn debug_block(Query(query): Query<BlockQuery>) -> String {
         std::thread::current().id()
     );
     std::thread::sleep(Duration::from_millis(query.ms)); //-- 나쁜 예: worker를 막음
-    
+
     //-- [**] async로 시간을 잡아 먹지 않는다. 그러나, 여기 이 예제는 나쁜 예제를 보여주기 위해 아래 코드는 사용하지 않는다.
     // -- tokio::time::sleep(Duration::from_millis(query.ms)).await; //-- 비교: Pending으로 worker를 놓아 줌
     println!(
