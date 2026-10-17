@@ -64,7 +64,7 @@ queued ──► running ──► succeeded
 
 ---
 
-## 2주차 — 청크 단위 파일 분석 🔶
+## 2주차 — 청크 단위 파일 분석 ✅
 
 **목표:** 파일 전체를 메모리에 올리지 않고 UTF-8 로그를 나누어 읽으며 집계합니다. 분석 중에도 다른 HTTP 요청에 응답합니다.
 
@@ -109,24 +109,46 @@ queued ──► running ──► succeeded
 - [x] 개념 정리: 허용 목록 vs 거절 목록, `Path::join`의 절대 경로 규칙, 부분 읽기(`n == 0`만 파일 끝), 메모리 = 청크 + 행 한도 (파일 크기와 무관)
 - 입력 파일과 디렉터리 mount는 루트 [`PLAN.md`](../PLAN.md) 참고
 
-### 2-4. 관찰 실험 ⬜ ← 다음 시작점
+### 2-4. 관찰 실험 ✅
 
-| | 내용 |
-|---|---|
-| **입력** | 실험용 endpoint 호출 (예: `GET /debug/analyze?file=...&contains=...`) |
-| **기능** | 분석 중 await 전후의 thread ID 기록, 동시에 `/health` 호출 |
-| **출력** | 집계 JSON, trace 로그 |
+| endpoint | 입력 | 기능 | 출력 |
+|---|---|---|---|
+| `GET /debug/analyze` | `file`, `contains`, 선택 `chunk_bytes`, `delay_ms` | `INPUT_DIR` + `resolve_input_path` → `analyze_file` | 200 `Stats` JSON / `{"error": code}`: 400 `invalid_path`·`empty_pattern`, 404 `input_missing`, 422 `invalid_utf8`·`line_too_long`, 500 `io_error` |
+| `GET /debug/block` | `ms` | async handler 안에서 `std::thread::sleep` (나쁜 예) | 처리한 thread ID |
+| `GET /debug/block_offload` | `ms` | 같은 대기를 `spawn_blocking`에 맡김 | handler thread와 blocking thread ID |
 
-- [ ] 실습용 청크 지연 옵션 (작은 파일은 너무 빨리 끝나므로, 2-3에서 이동)
-- [ ] 여러 요청을 동시에 실행하며 worker thread ID 변화 관찰
-- [ ] `tokio::fs`가 내부적으로 blocking pool을 쓰는 것 확인
-- [ ] 긴 동기 계산을 async 안에서 돌리면 worker가 막히는 것 재현 → `spawn_blocking` 등과 비교
+- [x] 준비: `serde`, `AnalyzeOptions { max_line_bytes, chunk_bytes, chunk_delay }`, `AppState { pool, input_dir }`, router, handler 뼈대, 테스트 1개(`chunk_delay_slows_down_but_keeps_result`)
+- [x] `analyze_file`: `chunk_delay`만큼 청크마다 쉬기(`feed` 뒤, 0이면 건너뜀), `File::open`·`read`를 `Probe`로 감싸기
+- [x] `debug_analyze`, `error_response`: query → 경로 검증 → 분석 → 오류 코드별 HTTP 상태 (본문은 `err.code()`)
+- [x] `debug_block`(나쁜 예, `std::thread::sleep` 유지), `debug_block_offload`
+- [x] backend 컨테이너 다시 만들기 (`fixtures` mount, `INPUT_DIR` 적용)
+- [x] curl로 정상·오류 경우 확인: 200 (824바이트, 12행, `ERROR` 3행) / 400 `invalid_path`·`empty_pattern` / 404 `input_missing` / `contains` 없음은 axum이 400(text/plain)
+- [x] 실험 1~3 (아래 결과)
+- [x] `tokio::fs`가 내부적으로 blocking pool을 쓰는 것을 실험 결과로 설명
+
+**관찰 결과** (worker_threads = 2)
+
+| 실험 | 요청 | 기다리는 방식 | 결과 | `/health` |
+|---|---|---|---|---|
+| 1 | analyze 1개, 50B × 17청크 × 500ms | `tokio::time::sleep().await` | 8.58초 | 10회 모두 2~3.6ms |
+| 2 | analyze 4개 동시, 각 9청크 × 200ms | 같음 | **4개 모두 1.86초** | — |
+| 3a | block 5초 × 2개 동시 | `std::thread::sleep` (worker 위) | 5초 | **4.5초** (worker 둘 다 막힘) |
+| 3b | block 2초 × 3개 동시 | 같음 | **2초, 2초, 4초** (worker 수만큼만 진행) | — |
+| 3c | block_offload 5초 × 3개 동시 | `std::thread::sleep` (blocking pool) | 3개 모두 5초. handler는 worker 2·3, sleep은 thread 4·5·6 | 3ms |
+
+- **`file.open`, `file.read`는 824바이트 파일에서도 매번 Pending 1번 → Ready.** 일반 파일은 epoll로 기다릴 수 없어 `tokio::fs`가 blocking pool에 넘기고, 끝나면 blocking thread가 Waker를 깨운다. Pending과 Ready의 worker가 다른 경우가 많다 (3 → 2).
+- **Waker 출처 네 번째: blocking pool 작업 완료.** (pool 반환, I/O driver, time driver에 이어)
+- **동시성 ≠ 병렬성:** worker 2개가 동시에 실행하는 것은 2개뿐이지만, Pending으로 기다리는 task는 몇 개든 함께 진행된다. W가 N을 제한하지 않으므로 N·Q는 직접 제한해야 한다 (5주차).
+- **선점 없음:** Tokio는 실행 중인 poll을 빼앗지 못한다. `.await` 없이 오래 걸리는 일(동기 sleep, CPU 계산, 동기 라이브러리)은 그 worker를 막는다. 해결은 `spawn_blocking`으로 다른 OS thread에 옮기는 것.
+- **`sleep(0)`도 비용이 있다:** 타이머 해상도 1ms. 지연 0일 때 건너뛰자 테스트 전체 0.30s → 0.04s.
+- `?`로 일찍 반환하면 함수 끝의 로그가 찍히지 않는다 (오류 요청은 BEGIN만 남음).
+- `file.open` 첫 poll 2ms: 쉬던 blocking pool이 새 OS thread를 만드는 비용으로 추정 (기본 10초 유휴 후 정리).
 
 **완료 기준:** 파일 전체를 적재하지 않고 분석하며 다른 HTTP 요청에 응답합니다. multi_thread도 긴 동기 계산을 선점하지 않음을 설명할 수 있습니다.
 
 ---
 
-## 3주차 — 접수와 조회 API ⬜
+## 3주차 — 접수와 조회 API ⬜ ← 다음 시작점
 
 **목표:** `POST /jobs`가 Queued 레코드를 commit한 뒤에 202를 반환합니다. `GET /jobs/{id}`로 저장된 상태를 조회합니다.
 
@@ -263,7 +285,9 @@ queued ──► running ──► succeeded
 | 항목 | 언제 |
 |---|---|
 | `'\n'`이 들어간 검색 문자열은 어떤 행에도 매칭되지 않음 → `new()`에서 거절할지 (`POST /jobs` 400과 연결) | 3주차 |
-| `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후) | 2-4 |
+| `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후. 2-4는 작은 파일만 사용) | 필요할 때 |
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
-| `analyzer.rs`의 `#![allow(dead_code)]` — HTTP 경로에 연결하면 제거 | 2-4 또는 4주차 |
+| `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차 |
+| 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
+| handler 응답 형식 통일 (`Query` 추출 실패는 axum의 text/plain 400) | 3주차 `error.rs` |

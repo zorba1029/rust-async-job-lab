@@ -14,17 +14,16 @@
 // - 빈 검색 문자열은 new()에서 거절한다.
 // - feed()가 Err를 반환하면 호출자는 더 이상 feed()/finish()를 호출하지 않는다.
 
-// 아직 HTTP 경로에 연결하지 않아 테스트 밖에서는 쓰이지 않는다. 연결하면 이 줄을 지운다.
-#![allow(dead_code)]
 use std::fmt;
+use std::time::Duration;
 use std::path::{Path, PathBuf, Component};
 use tokio::io::{
     AsyncReadExt,
 };
-
+use crate::probe::Probe;
 
 /// jobs 테이블의 진행 checkpoint 컬럼과 같은 구성이다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Stats {
     pub bytes_read: u64,
     pub lines_scanned: u64,
@@ -87,7 +86,8 @@ impl LineAnalyzer {
     }
 
     /// 지금까지의 진행량. 아직 '\n'을 만나지 못한 마지막 행은 lines_scanned에 들어가지 않는다.
-    /// (6주차 진행 checkpoint에서 쓴다)
+    /// (6주차 진행 checkpoint에서 쓴다. 그때까지는 테스트에서만 쓰여 경고를 끈다)
+    #[allow(dead_code)]
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -185,6 +185,28 @@ pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
 /// 기본 행 길이 한도 ('\n' 제외)
 pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// 파일 분석 설정. 기본값이 실제 사용할 값이고, 실험과 테스트에서는 필요한 필드만 바꿔 쓴다.
+///   AnalyzeOptions { chunk_bytes: 4, ..Default::default() }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyzeOptions {
+    /// 행 길이 한도 ('\n' 제외)
+    pub max_line_bytes: usize,
+    /// 파일 읽기 한 번에 넘기는 크기
+    pub chunk_bytes: usize,
+    /// 청크 하나를 처리할 때마다 쉬는 시간. 실습용이며 기본은 0(지연 없음)
+    pub chunk_delay: Duration,
+}
+
+impl Default for AnalyzeOptions {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            chunk_delay: Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AnalyzeFileError {
     /// input_key가 입력 디렉터리 밖을 가리키거나 형식이 잘못됨
@@ -264,26 +286,52 @@ pub fn resolve_input_path(input_dir: &Path, input_key: &str) -> Result<PathBuf, 
 // - read는 "최대" 버퍼 크기만큼 읽는다. 파일 중간에서도 적게 읽힐 수 있으므로(부분 읽기)
 //   n < chunk_bytes를 끝으로 보면 안 되고, n == 0일 때만 파일 끝이다.
 // - 크기 0인 버퍼로 read하면 항상 0이 반환되어 파일 끝으로 착각한다. 그래서 최소 1바이트로 둔다.
-// - tokio::fs의 read가 실제로 어느 thread에서 실행되는지는 2-4에서 관찰한다.
+// - 일반 파일은 epoll로 기다릴 수 없다. tokio::fs는 open/read를 blocking pool(spawn_blocking)에 넘기므로
+//   작은 파일도 매번 Pending이 되고, blocking thread가 끝나면 Waker를 깨운다. 깨어난 task는 비어 있는
+//   아무 worker에서 다시 poll되어 Pending과 Ready의 thread가 다를 수 있다. (2-4 Probe 관찰)
+// - chunk_delay(실습용)는 feed 뒤에 쉰다. 그래야 쉬는 동안 stats()가 실제 처리량과 같다.
+//   tokio::time::sleep은 Pending을 반환해 worker를 놓아 주므로 분석 중에도 /health는 2~3ms였다.
+//   0일 때 sleep을 건너뛰는 이유: 타이머 해상도가 1ms라 sleep(0)도 청크마다 최대 약 1ms가 든다
+//   (테스트 전체 0.30s → 0.04s).
 pub async fn analyze_file(
     path: &Path,
     pattern: &str,
-    max_line_bytes: usize,
-    chunk_bytes: usize,
+    options: AnalyzeOptions,
 ) -> Result<Stats, AnalyzeFileError> {
-    let mut analyzer = LineAnalyzer::new(pattern, max_line_bytes)?;
-    let mut input_file = tokio::fs::File::open(path).await?;
-    let mut buffer = vec![0u8; chunk_bytes.max(1)];
+    let mut analyzer = LineAnalyzer::new(pattern, options.max_line_bytes)?;
+    //-- let mut input_file = tokio::fs::File::open(path).await?;
+    let file_fut = tokio::fs::File::open(path);
+    //-- let mut input_file = 
+    //     match Probe::new("file.open", file_fut).await {
+    //         Ok(file) => file,
+    //         Err(e) => return Err(AnalyzeFileError::Io(e)),
+    //     };
+    //-- using impl From<std::io::Error> for AnalyzeFileError
+    let mut input_file = Probe::new("file.open", file_fut).await?;
+
+    let mut buffer = vec![0u8; options.chunk_bytes.max(1)];
     loop {
-        let n = input_file.read(&mut buffer).await?;
-        if n == 0 {
-            break;
-        }
+        //-- simulate delay
+        //-- let n = input_file.read(&mut buffer).await?;
+        let reader_fut = input_file.read(&mut buffer);
+        //-- let n = match Probe::new("file.read", reader_fut).await {
+        //     Ok(n) => n,
+        //     Err(e) => return Err(AnalyzeFileError::Io(e)),
+        // };
+        let n = Probe::new("file.read", reader_fut).await?;
+
+        if n == 0 { break; } 
+
         analyzer.feed(&buffer[..n])?;
+
+        if !options.chunk_delay.is_zero() {
+            tokio::time::sleep(options.chunk_delay).await;
+        }
     }
 
     Ok(analyzer.finish()?)
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -469,13 +517,18 @@ mod tests {
         path
     }
 
+    /// 테스트용 설정: 행 길이 한도는 MAX, 청크 크기만 바꾼다.
+    fn options(chunk_bytes: usize) -> AnalyzeOptions {
+        AnalyzeOptions { max_line_bytes: MAX, chunk_bytes, ..Default::default() }
+    }
+
     #[tokio::test]
     async fn analyzes_file_with_any_chunk_size() {
         let contents = "INFO 시작\nERROR 실패 하나\nWARN 느림\nERROR 실패 둘".as_bytes();
         let path = temp_file("mixed.log", contents);
         // 청크 크기가 바뀌어도 결과는 같아야 한다 (1바이트, 문자 중간에서 잘리는 크기, 기본값)
         for chunk_bytes in [1, 2, 5, DEFAULT_CHUNK_BYTES] {
-            let result = analyze_file(&path, "ERROR", MAX, chunk_bytes).await;
+            let result = analyze_file(&path, "ERROR", options(chunk_bytes)).await;
             assert_eq!(result.unwrap(), stats(contents.len(), 4, 2), "chunk_bytes={chunk_bytes}");
         }
     }
@@ -483,20 +536,20 @@ mod tests {
     #[tokio::test]
     async fn empty_file_has_no_lines() {
         let path = temp_file("empty.log", b"");
-        assert_eq!(analyze_file(&path, "E", MAX, 4).await.unwrap(), stats(0, 0, 0));
+        assert_eq!(analyze_file(&path, "E", options(4)).await.unwrap(), stats(0, 0, 0));
     }
 
     #[tokio::test]
     async fn missing_file_is_input_missing() {
         let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
-        let err = analyze_file(&path, "E", MAX, 4).await.unwrap_err();
+        let err = analyze_file(&path, "E", options(4)).await.unwrap_err();
         assert_eq!(err.code(), "input_missing");
     }
 
     #[tokio::test]
     async fn invalid_utf8_file_fails_with_line_number() {
         let path = temp_file("invalid.log", b"ok\n\xff\nok\n");
-        let err = analyze_file(&path, "E", MAX, 2).await.unwrap_err();
+        let err = analyze_file(&path, "E", options(2)).await.unwrap_err();
         assert!(
             matches!(err, AnalyzeFileError::Analyze(AnalyzeError::InvalidUtf8 { line: 2 })),
             "got {err:?}"
@@ -507,7 +560,23 @@ mod tests {
     #[tokio::test]
     async fn empty_pattern_fails_before_opening_file() {
         let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
-        let err = analyze_file(&path, "", MAX, 4).await.unwrap_err();
+        let err = analyze_file(&path, "", options(4)).await.unwrap_err();
         assert_eq!(err.code(), "empty_pattern");
+    }
+
+    #[tokio::test]
+    async fn chunk_delay_slows_down_but_keeps_result() {
+        let contents = b"ERROR a\nok\nERROR b\n"; // 19바이트
+        let path = temp_file("delay.log", contents);
+        let delayed = AnalyzeOptions { chunk_delay: Duration::from_millis(5), ..options(4) };
+        let started = std::time::Instant::now();
+        let result = analyze_file(&path, "ERROR", delayed).await.unwrap();
+        assert_eq!(result, stats(contents.len(), 3, 2));
+        // 19바이트를 4바이트씩 읽으면 청크 5개 → 최소 5 × 5ms
+        assert!(
+            started.elapsed() >= Duration::from_millis(25),
+            "elapsed {:?}: chunk_delay was not applied",
+            started.elapsed()
+        );
     }
 }

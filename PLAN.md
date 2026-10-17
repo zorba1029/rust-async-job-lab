@@ -18,7 +18,7 @@
 | 주차 | 날짜 | 주제 | 핵심 산출물 | 상태 |
 |---|---|---|---|---|
 | 1 | 10/9~10 | 인프라·DB 기반 | Compose, MySQL, `/health`·`/ready`, migration | ✅ |
-| 2 | 10/16~17 | 청크 단위 파일 분석 | `LineAnalyzer` ✅ → 파일 읽기 → thread 관찰 | 🔶 |
+| 2 | 10/16~17 | 청크 단위 파일 분석 | `LineAnalyzer`, 파일 읽기, thread 관찰 (`/debug/*`) | ✅ |
 | 3 | 10/23~24 | 접수·조회 API | `POST /jobs` (commit 후 202), `GET /jobs/{id}` | ⬜ |
 | 4 | 10/30~31 | 실행 엔진 | Job Manager, Job task, Queued→Running→Succeeded | ⬜ |
 | | | **중간 점검** | 접수 → 실행 → 조회 경로 확보 | |
@@ -32,7 +32,7 @@
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 2주차 2-4 (관찰 실험) → [`backend/PLAN.md`](backend/PLAN.md) 2주차
+**다음 시작점:** 3주차 접수·조회 API → [`backend/PLAN.md`](backend/PLAN.md) 3주차 (2주차 주간 기록은 위치를 정한 뒤 작성)
 
 ---
 

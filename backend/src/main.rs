@@ -27,7 +27,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .acquire_timeout(Duration::from_secs(3))
         .connect_lazy(&std::env::var("DATABASE_URL")?)?;
 
-    let app = api::router(pool);
+    // 입력 로그 디렉터리. compose가 ./backend/fixtures를 read-only로 mount한 경로를 넘겨준다.
+    let input_dir = std::path::PathBuf::from(std::env::var("INPUT_DIR")?);
+
+    let app = api::router(api::AppState { pool, input_dir });
 
     let listener = TcpListener::bind("0.0.0.0:3000").await?;
     println!("Listening on {}", listener.local_addr()?);
