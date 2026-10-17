@@ -14,13 +14,11 @@
 // - 빈 검색 문자열은 new()에서 거절한다.
 // - feed()가 Err를 반환하면 호출자는 더 이상 feed()/finish()를 호출하지 않는다.
 
-use std::fmt;
-use std::time::Duration;
-use std::path::{Path, PathBuf, Component};
-use tokio::io::{
-    AsyncReadExt,
-};
 use crate::probe::Probe;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 /// jobs 테이블의 진행 checkpoint 컬럼과 같은 구성이다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -34,8 +32,13 @@ pub struct Stats {
 pub enum AnalyzeError {
     EmptyPattern,
     /// line은 1부터 시작하는 행 번호
-    InvalidUtf8 { line: u64 },
-    LineTooLong { line: u64, max_bytes: usize },
+    InvalidUtf8 {
+        line: u64,
+    },
+    LineTooLong {
+        line: u64,
+        max_bytes: usize,
+    },
 }
 
 impl AnalyzeError {
@@ -97,16 +100,18 @@ impl LineAnalyzer {
             return Err(AnalyzeError::LineTooLong {
                 line: self.stats.lines_scanned + 1,
                 max_bytes: self.max_line_bytes,
-            })
+            });
         }
-        
+
         let utf8_line = match std::str::from_utf8(line) {
             Ok(utf8_line) => utf8_line,
-            Err(_) => return Err(AnalyzeError::InvalidUtf8 { 
-                line: self.stats.lines_scanned + 1
-            })
+            Err(_) => {
+                return Err(AnalyzeError::InvalidUtf8 {
+                    line: self.stats.lines_scanned + 1,
+                });
+            }
         };
-        
+
         self.stats.lines_scanned += 1;
 
         if utf8_line.contains(&self.pattern) {
@@ -136,12 +141,12 @@ impl LineAnalyzer {
         let mut rest = chunk;
         while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let line = &rest[..pos];
-            rest = &rest[pos+1..];
+            rest = &rest[pos + 1..];
             //-- pending이 비어 있으면 chunk 슬라이스를 복사 없이 그대로 검사한다.
             if self.pending.is_empty() {
                 self.complete_line(&line)?;
             } else {
-                let log_line = [&self.pending, &line[..]].concat(); 
+                let log_line = [&self.pending, &line[..]].concat();
                 self.pending.clear();
                 self.complete_line(&log_line)?;
             }
@@ -150,9 +155,9 @@ impl LineAnalyzer {
         self.pending.extend_from_slice(&rest[..]);
 
         if self.pending.len() > self.max_line_bytes {
-            return Err(AnalyzeError::LineTooLong { 
+            return Err(AnalyzeError::LineTooLong {
                 line: self.stats.lines_scanned + 1,
-                max_bytes: self.max_line_bytes, 
+                max_bytes: self.max_line_bytes,
             });
         }
 
@@ -268,11 +273,11 @@ pub fn resolve_input_path(input_dir: &Path, input_key: &str) -> Result<PathBuf, 
     for comp in Path::new(input_key).components() {
         match comp {
             Component::Normal(_) => normal_count += 1,
-            //-- i.e. Component::RootDir | Component:: ParentDir | Component::CurDir 
+            //-- i.e. Component::RootDir | Component:: ParentDir | Component::CurDir
             _ => return Err(AnalyzeFileError::InvalidPath),
         }
     }
-    
+
     if normal_count == 0 {
         return Err(AnalyzeFileError::InvalidPath);
     }
@@ -301,7 +306,7 @@ pub async fn analyze_file(
     let mut analyzer = LineAnalyzer::new(pattern, options.max_line_bytes)?;
     //-- let mut input_file = tokio::fs::File::open(path).await?;
     let file_fut = tokio::fs::File::open(path);
-    //-- let mut input_file = 
+    //-- let mut input_file =
     //     match Probe::new("file.open", file_fut).await {
     //         Ok(file) => file,
     //         Err(e) => return Err(AnalyzeFileError::Io(e)),
@@ -320,7 +325,9 @@ pub async fn analyze_file(
         // };
         let n = Probe::new("file.read", reader_fut).await?;
 
-        if n == 0 { break; } 
+        if n == 0 {
+            break;
+        }
 
         analyzer.feed(&buffer[..n])?;
 
@@ -331,7 +338,6 @@ pub async fn analyze_file(
 
     Ok(analyzer.finish()?)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -348,7 +354,12 @@ mod tests {
     }
 
     /// input을 chunk_size 바이트씩 잘라 feed한 뒤 finish한다.
-    fn run(input: &[u8], pattern: &str, max_line_bytes: usize, chunk_size: usize) -> Result<Stats, AnalyzeError> {
+    fn run(
+        input: &[u8],
+        pattern: &str,
+        max_line_bytes: usize,
+        chunk_size: usize,
+    ) -> Result<Stats, AnalyzeError> {
         let mut analyzer = LineAnalyzer::new(pattern, max_line_bytes)?;
         for chunk in input.chunks(chunk_size) {
             analyzer.feed(chunk)?;
@@ -358,10 +369,18 @@ mod tests {
 
     /// 청크 크기를 1바이트부터 입력 전체까지 바꿔 가며 모두 같은 결과인지 확인한다.
     /// 청크 경계가 행 중간, '\n' 앞뒤, 멀티바이트 문자 중간에 오는 경우를 모두 지난다.
-    fn run_all_chunk_sizes(input: &[u8], pattern: &str, max_line_bytes: usize) -> Result<Stats, AnalyzeError> {
+    fn run_all_chunk_sizes(
+        input: &[u8],
+        pattern: &str,
+        max_line_bytes: usize,
+    ) -> Result<Stats, AnalyzeError> {
         let whole = run(input, pattern, max_line_bytes, input.len().max(1));
         for size in 1..=input.len().max(1) {
-            assert_eq!(run(input, pattern, max_line_bytes, size), whole, "chunk_size={size}");
+            assert_eq!(
+                run(input, pattern, max_line_bytes, size),
+                whole,
+                "chunk_size={size}"
+            );
         }
         whole
     }
@@ -391,7 +410,10 @@ mod tests {
 
     #[test]
     fn crlf_lines_are_split_on_newline() {
-        assert_eq!(run_all_chunk_sizes(b"a\r\nb\r\n", "b", MAX), Ok(stats(6, 2, 1)));
+        assert_eq!(
+            run_all_chunk_sizes(b"a\r\nb\r\n", "b", MAX),
+            Ok(stats(6, 2, 1))
+        );
     }
 
     // 포함 검사
@@ -399,30 +421,45 @@ mod tests {
     #[test]
     fn counts_matching_lines() {
         let input = b"ERROR one\nok\nERROR two";
-        assert_eq!(run_all_chunk_sizes(input, "ERROR", MAX), Ok(stats(input.len(), 3, 2)));
+        assert_eq!(
+            run_all_chunk_sizes(input, "ERROR", MAX),
+            Ok(stats(input.len(), 3, 2))
+        );
     }
 
     #[test]
     fn match_is_case_sensitive() {
         let input = b"error\nError\nERROR\n";
-        assert_eq!(run_all_chunk_sizes(input, "ERROR", MAX), Ok(stats(input.len(), 3, 1)));
+        assert_eq!(
+            run_all_chunk_sizes(input, "ERROR", MAX),
+            Ok(stats(input.len(), 3, 1))
+        );
     }
 
     #[test]
     fn multiple_matches_in_one_line_count_once() {
         let input = b"ERROR ERROR\n";
-        assert_eq!(run_all_chunk_sizes(input, "ERROR", MAX), Ok(stats(input.len(), 1, 1)));
+        assert_eq!(
+            run_all_chunk_sizes(input, "ERROR", MAX),
+            Ok(stats(input.len(), 1, 1))
+        );
     }
 
     #[test]
     fn multibyte_text_split_across_chunks() {
         let input = "가나다\n에러 발생\n정상\n".as_bytes();
-        assert_eq!(run_all_chunk_sizes(input, "에러", MAX), Ok(stats(input.len(), 3, 1)));
+        assert_eq!(
+            run_all_chunk_sizes(input, "에러", MAX),
+            Ok(stats(input.len(), 3, 1))
+        );
     }
 
     #[test]
     fn empty_pattern_is_rejected() {
-        assert_eq!(LineAnalyzer::new("", MAX).err(), Some(AnalyzeError::EmptyPattern));
+        assert_eq!(
+            LineAnalyzer::new("", MAX).err(),
+            Some(AnalyzeError::EmptyPattern)
+        );
     }
 
     // UTF-8
@@ -448,14 +485,20 @@ mod tests {
 
     #[test]
     fn line_at_limit_is_ok() {
-        assert_eq!(run_all_chunk_sizes(b"12345678\nx", "x", 8), Ok(stats(10, 2, 1)));
+        assert_eq!(
+            run_all_chunk_sizes(b"12345678\nx", "x", 8),
+            Ok(stats(10, 2, 1))
+        );
     }
 
     #[test]
     fn line_over_limit_fails() {
         assert_eq!(
             run_all_chunk_sizes(b"ok\n123456789\nok\n", "E", 8),
-            Err(AnalyzeError::LineTooLong { line: 2, max_bytes: 8 })
+            Err(AnalyzeError::LineTooLong {
+                line: 2,
+                max_bytes: 8
+            })
         );
     }
 
@@ -463,7 +506,10 @@ mod tests {
     fn last_line_over_limit_fails() {
         assert_eq!(
             run_all_chunk_sizes(b"123456789", "E", 8),
-            Err(AnalyzeError::LineTooLong { line: 1, max_bytes: 8 })
+            Err(AnalyzeError::LineTooLong {
+                line: 1,
+                max_bytes: 8
+            })
         );
     }
 
@@ -473,7 +519,13 @@ mod tests {
         let mut analyzer = LineAnalyzer::new("E", 8).unwrap();
         assert_eq!(analyzer.feed(b"1234"), Ok(()));
         assert_eq!(analyzer.feed(b"5678"), Ok(()));
-        assert_eq!(analyzer.feed(b"9"), Err(AnalyzeError::LineTooLong { line: 1, max_bytes: 8 }));
+        assert_eq!(
+            analyzer.feed(b"9"),
+            Err(AnalyzeError::LineTooLong {
+                line: 1,
+                max_bytes: 8
+            })
+        );
     }
 
     // 진행량
@@ -491,16 +543,32 @@ mod tests {
     #[test]
     fn resolves_plain_and_nested_names() {
         let dir = Path::new("/data/input");
-        assert_eq!(resolve_input_path(dir, "sample.log").unwrap(), dir.join("sample.log"));
-        assert_eq!(resolve_input_path(dir, "logs/app.log").unwrap(), dir.join("logs/app.log"));
+        assert_eq!(
+            resolve_input_path(dir, "sample.log").unwrap(),
+            dir.join("sample.log")
+        );
+        assert_eq!(
+            resolve_input_path(dir, "logs/app.log").unwrap(),
+            dir.join("logs/app.log")
+        );
     }
 
     #[test]
     fn rejects_paths_outside_input_dir() {
         let dir = Path::new("/data/input");
-        for key in ["", ".", "../etc/passwd", "logs/../../secret", "/etc/passwd", "./sample.log"] {
+        for key in [
+            "",
+            ".",
+            "../etc/passwd",
+            "logs/../../secret",
+            "/etc/passwd",
+            "./sample.log",
+        ] {
             assert!(
-                matches!(resolve_input_path(dir, key), Err(AnalyzeFileError::InvalidPath)),
+                matches!(
+                    resolve_input_path(dir, key),
+                    Err(AnalyzeFileError::InvalidPath)
+                ),
                 "input_key={key:?} should be rejected"
             );
         }
@@ -519,7 +587,11 @@ mod tests {
 
     /// 테스트용 설정: 행 길이 한도는 MAX, 청크 크기만 바꾼다.
     fn options(chunk_bytes: usize) -> AnalyzeOptions {
-        AnalyzeOptions { max_line_bytes: MAX, chunk_bytes, ..Default::default() }
+        AnalyzeOptions {
+            max_line_bytes: MAX,
+            chunk_bytes,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -529,14 +601,21 @@ mod tests {
         // 청크 크기가 바뀌어도 결과는 같아야 한다 (1바이트, 문자 중간에서 잘리는 크기, 기본값)
         for chunk_bytes in [1, 2, 5, DEFAULT_CHUNK_BYTES] {
             let result = analyze_file(&path, "ERROR", options(chunk_bytes)).await;
-            assert_eq!(result.unwrap(), stats(contents.len(), 4, 2), "chunk_bytes={chunk_bytes}");
+            assert_eq!(
+                result.unwrap(),
+                stats(contents.len(), 4, 2),
+                "chunk_bytes={chunk_bytes}"
+            );
         }
     }
 
     #[tokio::test]
     async fn empty_file_has_no_lines() {
         let path = temp_file("empty.log", b"");
-        assert_eq!(analyze_file(&path, "E", options(4)).await.unwrap(), stats(0, 0, 0));
+        assert_eq!(
+            analyze_file(&path, "E", options(4)).await.unwrap(),
+            stats(0, 0, 0)
+        );
     }
 
     #[tokio::test]
@@ -551,7 +630,10 @@ mod tests {
         let path = temp_file("invalid.log", b"ok\n\xff\nok\n");
         let err = analyze_file(&path, "E", options(2)).await.unwrap_err();
         assert!(
-            matches!(err, AnalyzeFileError::Analyze(AnalyzeError::InvalidUtf8 { line: 2 })),
+            matches!(
+                err,
+                AnalyzeFileError::Analyze(AnalyzeError::InvalidUtf8 { line: 2 })
+            ),
             "got {err:?}"
         );
         assert_eq!(err.code(), "invalid_utf8");
@@ -568,7 +650,10 @@ mod tests {
     async fn chunk_delay_slows_down_but_keeps_result() {
         let contents = b"ERROR a\nok\nERROR b\n"; // 19바이트
         let path = temp_file("delay.log", contents);
-        let delayed = AnalyzeOptions { chunk_delay: Duration::from_millis(5), ..options(4) };
+        let delayed = AnalyzeOptions {
+            chunk_delay: Duration::from_millis(5),
+            ..options(4)
+        };
         let started = std::time::Instant::now();
         let result = analyze_file(&path, "ERROR", delayed).await.unwrap();
         assert_eq!(result, stats(contents.len(), 3, 2));

@@ -4,10 +4,10 @@
 // - 시각은 KST NaiveDateTime으로 넣고 읽는다 (clock.rs). NaiveDateTime는 DB와 주고받지 않는다.
 
 use chrono::NaiveDateTime;
-use sqlx::{MySqlPool,};
+use sqlx::MySqlPool;
 
-use crate::probe::Probe;
 use crate::model::{JobId, JobStatus};
+use crate::probe::Probe;
 
 /// jobs 한 행. 컬럼 이름과 필드 이름이 같아야 FromRow가 맞춰 준다.
 /// 타입 대응: BIGINT UNSIGNED → u64, INT UNSIGNED → u32, TINYINT(1) → bool, DATETIME(3) → NaiveDateTime (값은 KST)
@@ -54,22 +54,25 @@ pub async fn insert_queued(pool: &MySqlPool, job: &NewJob<'_>) -> Result<JobId, 
     // - AUTO_INCREMENT는 rollback돼도 되돌리지 않으므로 id에 빈 번호가 생길 수 있다.
     // 관찰(3주차, pool 크기 1): 정상 begin 3ms / insert 16ms / commit 6ms (모두 소켓 응답 대기, I/O driver가 깨움).
     //   pool 포화 중에는 begin만 3,005ms 뒤 PoolTimedOut이고 insert·commit은 실행되지 않았다.
-    // let mut tx = pool.begin().await?;
+    // --let mut tx = pool.begin().await?;
     let mut tx = Probe::new("tx.begin", pool.begin()).await?;
     let sql_result = Probe::new(
         "tx.insert",
-        sqlx::query("INSERT INTO jobs (input_key, contains, status, created_at, timeout_ms, updated_at) \
-                                 VALUES (?, ?, ?, ?, ?, ?)")
+        sqlx::query(
+            "INSERT INTO jobs (input_key, contains, status, created_at, timeout_ms, updated_at) \
+                                 VALUES (?, ?, ?, ?, ?, ?)",
+        )
         .bind(job.input_key)
         .bind(job.contains)
         .bind(JobStatus::Queued.as_str())
         .bind(job.now) //- created_at
         .bind(job.timeout_ms)
-        .bind(job.now)  //- updated_at
-        .execute(&mut *tx))
-        .await?;
+        .bind(job.now) //- updated_at
+        .execute(&mut *tx),
+    )
+    .await?;
+
     Probe::new("tx.commit", tx.commit()).await?;
-    
 
     Ok(JobId(sql_result.last_insert_id()))
 }
@@ -84,10 +87,11 @@ pub async fn get_job(pool: &MySqlPool, id: JobId) -> Result<Option<JobRow>, sqlx
                     owner_id, cancel_requested, timeout_ms, error_code, bytes_read, lines_scanned, \
                     matching_lines, updated_at \
              FROM jobs \
-             WHERE id = ? ")
-             .bind(id.0)
-             .fetch_optional(pool)
-             .await?;
+             WHERE id = ? ",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
 
     Ok(result)
 }

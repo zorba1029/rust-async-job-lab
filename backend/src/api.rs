@@ -1,26 +1,26 @@
 // HTTP Router와 handler.
 
 use axum::{
-    extract::{rejection::JsonRejection, FromRef, Path, Query, State},
+    Json, Router,
+    extract::{FromRef, Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post},
-    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::MySqlPool;
-use std::{path::PathBuf, rc::Rc, time::Instant};
 use std::time::Duration;
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use crate::{
-    analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats}, 
-    clock, 
-    model::DEFAULT_JOB_TIMEOUT_MS
-};
-use crate::probe::Probe;
 use crate::clock::with_kst_offset;
 use crate::error::ApiError;
 use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
+use crate::probe::Probe;
 use crate::repository::{self, JobRow, NewJob};
+use crate::{
+    analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats},
+    clock,
+    model::DEFAULT_JOB_TIMEOUT_MS,
+};
 
 /// handler들이 공유하는 상태. Router에 한 번 넣으면 요청마다 clone되어 전달된다.
 #[derive(Clone)]
@@ -58,16 +58,9 @@ async fn check_db(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     let label: String = Rc::unwrap_or_clone(label);
     let sql = format!("/* probe:{} */ SELECT 1", label);
 
-    let mut conn = Probe::new(
-        "ready.acquire", 
-        pool.acquire()
-    ).await?;
-    
-    Probe::new(
-        "ready.query", 
-        sqlx::query(&sql).execute(&mut *conn),
-    )
-    .await?;
+    let mut conn = Probe::new("ready.acquire", pool.acquire()).await?;
+
+    Probe::new("ready.query", sqlx::query(&sql).execute(&mut *conn)).await?;
 
     println!("check finished: {}", label);
     Ok(())
@@ -101,7 +94,7 @@ async fn health() -> StatusCode {
 //                 Ok(conn) => conn,
 //                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
 //             };
-            
+
 //             match sqlx::query("SELECT 1").execute(&mut *conn).await {
 //             // match sqlx::query("SELECT SLEEP(1)").execute(&mut *conn).await {
 //                 Ok(_) => StatusCode::OK,
@@ -149,21 +142,20 @@ async fn ready(State(pool): State<MySqlPool>) -> StatusCode {
 // }
 async fn slow(State(pool): State<MySqlPool>) -> StatusCode {
     let start = Instant::now();
-    let mut conn = 
-        match Probe::new("db.acquire", pool.acquire()).await {
-            Ok(conn) => conn,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
-        };
+    let mut conn = match Probe::new("db.acquire", pool.acquire()).await {
+        Ok(conn) => conn,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
+    };
     let connected = Instant::now();
     let connected_ts = connected.duration_since(start).as_micros();
     println!("slow: connection acquired - connected = {connected_ts}u_secs");
 
     // MySql 서버에서 느린 쿼리를 재현한다.
     let result = Probe::new(
-            "db.query",
-            sqlx::query("SELECT SLEEP(10)").execute(&mut *conn),
-        )
-        .await;
+        "db.query",
+        sqlx::query("SELECT SLEEP(10)").execute(&mut *conn),
+    )
+    .await;
     let finished = Instant::now();
     let finished_ts = finished.duration_since(connected).as_millis();
     println!("slow: query finished - connected_ts={connected_ts}us, finished={finished_ts}ms");
@@ -204,7 +196,11 @@ async fn debug_analyze(
     // 관찰(2-4): 분석 중 file.open/file.read는 매번 Pending → blocking pool이 깨움 → 다른 worker에서
     //   Ready가 되기도 한다. 그래서 BEGIN과 END의 thread가 다를 수 있다.
     // --
-    println!("debug_analyze() BEGIN - file={} thread={:?}", query.file, std::thread::current().id());
+    println!(
+        "debug_analyze() BEGIN - file={} thread={:?}",
+        query.file,
+        std::thread::current().id()
+    );
     // --
     // let input_path = match analyzer::resolve_input_path(&state.input_dir, &query.file) {
     //     Ok(path_buf) => path_buf,
@@ -212,14 +208,14 @@ async fn debug_analyze(
     // };
     let input_path = analyzer::resolve_input_path(&state.input_dir, &query.file)
         .map_err(|e| error_response(&e))?;
-    
+
     let mut options = AnalyzeOptions::default();
-    
-    // -- 
+
+    // --
     // if let Some(chunk_bytes) = query.chunk_bytes {
-    //     options.chunk_bytes = chunk_bytes; 
+    //     options.chunk_bytes = chunk_bytes;
     // }
-    options.chunk_bytes = query.chunk_bytes.unwrap_or( analyzer::DEFAULT_CHUNK_BYTES);
+    options.chunk_bytes = query.chunk_bytes.unwrap_or(analyzer::DEFAULT_CHUNK_BYTES);
 
     // --
     // if let Some(delay_ms) = query.delay_ms {
@@ -236,7 +232,11 @@ async fn debug_analyze(
         .await
         .map_err(|e| error_response(&e))?;
 
-    println!("debug_analyze() END - file={} thread={:?}", query.file, std::thread::current().id());
+    println!(
+        "debug_analyze() END - file={} thread={:?}",
+        query.file,
+        std::thread::current().id()
+    );
     Ok(Json(Stats {
         bytes_read: anal_result.bytes_read,
         lines_scanned: anal_result.lines_scanned,
@@ -254,11 +254,11 @@ fn error_response(err: &AnalyzeFileError) -> DebugError {
     // 이 코드는 이후 jobs.error_code에 저장할 값과 같다.
     // --------------
     // let status = match err.code() {
-    //     "invalid_path" | "empty_pattern" => 
+    //     "invalid_path" | "empty_pattern" =>
     //         (StatusCode::BAD_REQUEST, Json(ErrorBody { error: "BAD_RQUEST" })),
-    //     "input_missing" => 
+    //     "input_missing" =>
     //         (StatusCode::NOT_FOUND, Json(ErrorBody { error: "NOT_FOUND" })),
-    //     "invalid_utf8" | "line_too_long" => 
+    //     "invalid_utf8" | "line_too_long" =>
     //         (StatusCode::UNPROCESSABLE_ENTITY, Json(ErrorBody { error: "UNPROCESSABLE_ENTITY" })),
     //     _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorBody { error: "INTERNAL_SERVER_ERROR" })),
     // };
@@ -292,12 +292,25 @@ async fn debug_block(Query(query): Query<BlockQuery>) -> String {
     // 관찰(2-4, worker 2개): 5초 block 2개 도중 /health 4.5초. 2초 block 3개는 2, 2, 4초.
     // CPU 계산이나 동기 라이브러리 호출도 같은 방식으로 worker를 막는다.
     // --------------
-    println!("debug_block() BEGIN - delay_ms={} thread={:?}", &query.ms, std::thread::current().id());
-    std::thread::sleep(Duration::from_millis(query.ms));  //-- 나쁜 예: worker를 막음
+    println!(
+        "debug_block() BEGIN - delay_ms={} thread={:?}",
+        &query.ms,
+        std::thread::current().id()
+    );
+    std::thread::sleep(Duration::from_millis(query.ms)); //-- 나쁜 예: worker를 막음
+    
     //-- [**] async로 시간을 잡아 먹지 않는다. 그러나, 여기 이 예제는 나쁜 예제를 보여주기 위해 아래 코드는 사용하지 않는다.
     // -- tokio::time::sleep(Duration::from_millis(query.ms)).await; //-- 비교: Pending으로 worker를 놓아 줌
-    println!("debug_block() END - delay_ms={} thread={:?}", query.ms, std::thread::current().id());
-    format!("debug_block() RETURN - delay_ms={} on thread={:?}", query.ms, std::thread::current().id())
+    println!(
+        "debug_block() END - delay_ms={} thread={:?}",
+        query.ms,
+        std::thread::current().id()
+    );
+    format!(
+        "debug_block() RETURN - delay_ms={} on thread={:?}",
+        query.ms,
+        std::thread::current().id()
+    )
 }
 
 //-- test curl:
@@ -317,23 +330,33 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
     // -----
     let delay_ms = query.ms;
     let handler_thread_id = std::thread::current().id();
-    println!("debug_blocking_offload() BEGIN - delay={}ms handler_thread_id={:?}", delay_ms, handler_thread_id);
+    println!(
+        "debug_blocking_offload() BEGIN - delay={}ms handler_thread_id={:?}",
+        delay_ms, handler_thread_id
+    );
     let result = tokio::task::spawn_blocking(move || {
         std::thread::sleep(Duration::from_millis(delay_ms));
         std::thread::current().id()
-    }).await;
-    
+    })
+    .await;
+
     let handler_thread_id = std::thread::current().id();
     match result {
         Ok(thread_id) => {
-            println!("debug_blocking_offload() END - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}", 
-                delay_ms, handler_thread_id, thread_id);
-            return format!("debug_blocking_offload() RETURN - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}", 
-                delay_ms, handler_thread_id, thread_id);
+            println!(
+                "debug_blocking_offload() END - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}",
+                delay_ms, handler_thread_id, thread_id
+            );
+            return format!(
+                "debug_blocking_offload() RETURN - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}",
+                delay_ms, handler_thread_id, thread_id
+            );
         }
         Err(e) => {
-            return format!("debug_analyzed() RETURN - JoinError:{} delay_ms={}ms on handler_thread_id={:?}", 
-                e, delay_ms, handler_thread_id);
+            return format!(
+                "debug_analyzed() RETURN - JoinError:{} delay_ms={}ms on handler_thread_id={:?}",
+                e, delay_ms, handler_thread_id
+            );
         }
     }
 }
@@ -363,7 +386,7 @@ async fn create_job(
             return Err(ApiError::InvalidJson);
         }
     };
-    
+
     req.validate()?;
 
     let new_job = NewJob {
@@ -375,10 +398,13 @@ async fn create_job(
 
     let ret_job = repository::insert_queued(&pool, &new_job).await?;
 
-    Ok((StatusCode::ACCEPTED, Json(JobAccepted {
-        job_id: ret_job.to_external(),
-        status: JobStatus::Queued,
-    })))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(JobAccepted {
+            job_id: ret_job.to_external(),
+            status: JobStatus::Queued,
+        }),
+    ))
 }
 
 /// GET /jobs/{id}   예: /jobs/job-1
@@ -390,7 +416,7 @@ async fn read_job(
     // 응답은 DB 스냅샷이다. 메모리가 아니라 DB에서 읽으므로 backend를 재시작해도 같은 결과다 (3-4 실험 1).
     let job_id = match JobId::parse_external(&id) {
         Some(job_id) => job_id,
-        None => return Err(ApiError::InvalidJobId)
+        None => return Err(ApiError::InvalidJobId),
     };
 
     // --let fetched_job = match repository::get_job(&pool, job_id).await.unwrap() {
@@ -403,7 +429,7 @@ async fn read_job(
         .ok_or(ApiError::JobNotFound)?;
 
     let job_view = job_view(fetched_job)?;
-    
+
     Ok(Json(job_view))
 }
 

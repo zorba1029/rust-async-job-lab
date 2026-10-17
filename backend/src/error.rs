@@ -4,9 +4,9 @@
 // code는 기계용이며 jobs.error_code와 같은 어휘를 쓴다. 메시지에 경로, 로그 내용, SQL을 넣지 않는다.
 
 use axum::{
+    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::Serialize;
 

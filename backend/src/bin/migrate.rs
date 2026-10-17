@@ -43,7 +43,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // main이 Err를 반환하여 exit code가 0이 아니게 되므로 compose는 backend를 시작하지 않는다.
     MIGRATOR.run(&pool).await?;
 
-    for m in MIGRATOR.iter().filter(|m| !m.migration_type.is_down_migration()) {
+    for m in MIGRATOR
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+    {
         let state = if already_applied.contains(&m.version) {
             "already applied"
         } else {

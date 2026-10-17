@@ -1,8 +1,8 @@
 // 요청, 응답, Job 상태 타입 (계획서 §14 model.rs).
 
-use std::path::Path;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::analyzer::{Stats, resolve_input_path};
 use crate::error::ApiError;
@@ -106,6 +106,10 @@ pub struct CreateJobRequest {
 }
 
 impl CreateJobRequest {
+    // fn ensure(condition: bool, err: ApiError) -> Result<(), ApiError> {
+    //     if condition { Ok(()) } else { Err(err) }
+    // }
+
     /// DB에 넣기 전에 요청을 검사한다. 파일이 실제로 있는지는 보지 않는다 (실행할 때 input_missing).
     pub fn validate(&self) -> Result<(), ApiError> {
         // - file: 형식만 검사한다. 검사 대상은 resolve_input_path의 두 번째 인자(input_key)이고,
@@ -113,20 +117,28 @@ impl CreateJobRequest {
         // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
         // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
         //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
-        resolve_input_path(Path::new("/"), &self.file)
-            .map_err(|_| ApiError::InvalidPath)?;
+        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidPath)?;
 
         if self.contains.is_empty() {
             return Err(ApiError::EmptyPattern);
         }
-        
+        // --self.contains.is_empty().then_some(ApiError::EmptyPattern).map_or(Ok(()), Err)?;
+        // --CreateJobRequest::ensure(!self.contains.is_empty(), ApiError::EmptyPattern)?;
+
         if self.contains.contains('\n') {
             return Err(ApiError::PatternHasNewline);
         }
-        
+        // --self.contains.contains('\n').then_some(ApiError::PatternHasNewline).map_or(Ok(()), Err)?;
+        // --CreateJobRequest::ensure(!self.contains.contains('\n'), ApiError::PatternHasNewline)?;
+
         if self.file.chars().count() > 255 || self.contains.chars().count() > 255 {
             return Err(ApiError::FieldTooLong);
         }
+        // --CreateJobRequest::ensure(
+        //     self.file.chars().count() <= 255 && self.contains.chars().count() <= 255,
+        //     ApiError::FieldTooLong
+        // )?;
+
         Ok(())
     }
 }
@@ -167,7 +179,15 @@ mod tests {
         let strings: Vec<&str> = JobStatus::ALL.iter().map(|s| s.as_str()).collect();
         assert_eq!(
             strings,
-            ["queued", "running", "cancelling", "succeeded", "failed", "cancelled", "timed_out"]
+            [
+                "queued",
+                "running",
+                "cancelling",
+                "succeeded",
+                "failed",
+                "cancelled",
+                "timed_out"
+            ]
         );
     }
 
@@ -187,12 +207,27 @@ mod tests {
     fn job_id_round_trips() {
         assert_eq!(JobId(42).to_external(), "job-42");
         assert_eq!(JobId::parse_external("job-42"), Some(JobId(42)));
-        assert_eq!(JobId::parse_external("job-18446744073709551615"), Some(JobId(u64::MAX)));
+        assert_eq!(
+            JobId::parse_external("job-18446744073709551615"),
+            Some(JobId(u64::MAX))
+        );
     }
 
     #[test]
     fn job_id_rejects_other_spellings() {
-        for s in ["", "42", "job-", "job", "job-abc", "job--1", "job-+42", "job-042", "job-4 2", "JOB-42", "job-18446744073709551616"] {
+        for s in [
+            "",
+            "42",
+            "job-",
+            "job",
+            "job-abc",
+            "job--1",
+            "job-+42",
+            "job-042",
+            "job-4 2",
+            "JOB-42",
+            "job-18446744073709551616",
+        ] {
             assert_eq!(JobId::parse_external(s), None, "{s:?} should be rejected");
         }
     }
@@ -200,7 +235,10 @@ mod tests {
     // 요청 검증
 
     fn request(file: &str, contains: &str) -> CreateJobRequest {
-        CreateJobRequest { file: file.to_owned(), contains: contains.to_owned() }
+        CreateJobRequest {
+            file: file.to_owned(),
+            contains: contains.to_owned(),
+        }
     }
 
     #[test]
@@ -221,7 +259,13 @@ mod tests {
         ];
         for (req, code) in cases {
             let err = req.validate().expect_err(code);
-            assert_eq!(err.code(), code, "file={:?} contains={:?}", req.file, req.contains);
+            assert_eq!(
+                err.code(),
+                code,
+                "file={:?} contains={:?}",
+                req.file,
+                req.contains
+            );
         }
     }
 
@@ -230,7 +274,10 @@ mod tests {
         // "가"는 UTF-8로 3바이트. 255자 = 765바이트지만 VARCHAR(255) utf8mb4에 들어간다.
         assert!(request("sample.log", &"가".repeat(255)).validate().is_ok());
         assert_eq!(
-            request("sample.log", &"가".repeat(256)).validate().unwrap_err().code(),
+            request("sample.log", &"가".repeat(256))
+                .validate()
+                .unwrap_err()
+                .code(),
             "field_too_long"
         );
     }

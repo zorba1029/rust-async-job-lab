@@ -22,7 +22,10 @@ pub fn kst() -> FixedOffset {
 /// 지금 시각(KST). DATETIME(3)과 같게 밀리초까지만 남긴다.
 /// (그대로 넣으면 MySQL이 µs 이하를 반올림해서, 메모리 값과 저장된 값이 달라질 수 있다)
 pub fn now_kst() -> NaiveDateTime {
-    Utc::now().with_timezone(&kst()).naive_local().trunc_subsecs(3)
+    Utc::now()
+        .with_timezone(&kst())
+        .naive_local()
+        .trunc_subsecs(3)
 }
 
 /// DB에서 읽은 KST 값에 +09:00을 붙인다 (API 응답용).
@@ -52,7 +55,9 @@ mod tests {
 
     #[test]
     fn offset_is_added_without_changing_the_value() {
-        let naive = NaiveDateTime::parse_from_str("2026-10-17 11:00:00.123", "%Y-%m-%d %H:%M:%S%.3f").unwrap();
+        let naive =
+            NaiveDateTime::parse_from_str("2026-10-17 11:00:00.123", "%Y-%m-%d %H:%M:%S%.3f")
+                .unwrap();
         let with_offset = with_kst_offset(naive);
         assert_eq!(with_offset.to_rfc3339(), "2026-10-17T11:00:00.123+09:00");
         assert_eq!(with_offset.naive_local(), naive);
