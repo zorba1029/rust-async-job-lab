@@ -32,7 +32,7 @@
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 3주차 접수·조회 API → [`backend/PLAN.md`](backend/PLAN.md) 3주차 (2주차 주간 기록은 위치를 정한 뒤 작성)
+**다음 시작점:** 3주차 접수·조회 API → [`backend/PLAN.md`](backend/PLAN.md) 3주차 · 주간 기록: [`notes/`](notes/)
 
 ---
 
@@ -59,7 +59,7 @@
 | Docker | 컨테이너 시작·정지(`up/down/stop/start/run`)는 **직접 실행**합니다. Claude는 명령과 관찰 포인트만 드립니다. |
 | git push | 직접 합니다. |
 | 테스트 | backend가 떠 있으면 `docker compose exec backend cargo test`, 없으면 `docker compose run --rm --no-deps backend cargo test` |
-| 주간 기록 | 커밋, 구현 기능, 예상 동작, 실제 로그, 수정 이유, 남은 질문, 다음 목표 |
+| 주간 기록 | `notes/week-NN.md`. 커밋, 구현 기능, 예상 동작, 실제 로그, 수정 이유, 남은 질문, 다음 목표 (`docs/`에는 Word 계획서만 둠) |
 
 ---
 
@@ -131,5 +131,5 @@
 | 항목 | 언제 |
 |---|---|
 | 이전 이름 없는 MySQL 볼륨 정리 (`docker volume ls -f dangling=true`) | 직접 판단 |
-| `.gitignore`의 `docs/` — 계획서 docx는 첫 커밋에 들어가 계속 추적되지만, 앞으로 `docs/`에 새로 만드는 주간 기록은 커밋되지 않음 | 결정 필요 |
+| `.gitignore`의 `docs/` — 계획서 docx는 첫 커밋에 들어가 계속 추적됨. 주간 기록은 `notes/`에 두기로 함 | 해결 |
 | 코드 수준 메모 | [`backend/PLAN.md`](backend/PLAN.md#코드-메모) |

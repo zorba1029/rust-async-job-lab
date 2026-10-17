@@ -73,7 +73,8 @@ DB pool이 `max_connections(1)`로 설정돼 있습니다.
 ```
 async-job-lab/
 ├── backend/        # Rust package (Cargo.toml, src/, migrations/, fixtures/ 샘플 로그, scripts/ 재현 명령)
-├── docs/           # 전체 설계 문서, 주간 기록
+├── docs/           # 전체 설계 문서 (Word)
+├── notes/          # 주간 기록 (week-NN.md)
 ├── compose.yaml    # backend + mysql
 └── (예정) frontend/ infra/
 ```
