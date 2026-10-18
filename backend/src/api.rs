@@ -388,6 +388,7 @@ async fn create_job(
     };
 
     req.validate()?;
+    // req.validate_v3()?;
 
     let new_job = NewJob {
         input_key: &req.file,

@@ -87,10 +87,16 @@ impl JobId {
     pub fn parse_external(s: &str) -> Option<JobId> {
         // "042"와 "+42"도 u64::from_str은 42로 읽는다. 그대로 허용하면 같은 Job이 여러 표기로 흩어진다
         // (로그 검색, 캐시 키). 다시 to_external로 바꿔 입력과 같을 때만 받아 표기를 하나로 고정한다.
-        let rest_part = s.strip_prefix("job-")?;
-        let id = rest_part.parse::<u64>().ok()?;
-        let job_id = JobId(id);
-        (job_id.to_external() == s).then_some(job_id)
+        // --let rest_part = s.strip_prefix("job-")?;
+        // --let id = rest_part.parse::<u64>().ok()?;
+        // let id = s.strip_prefix("job-")?.parse::<u64>().ok()?;
+        // let job_id = JobId(id);
+        // (job_id.to_external() == s).then_some(job_id)
+        let digits = s.strip_prefix("job-")?;
+        if digits != "0" && digits.starts_with(['0', '+']) {
+            return None; // "042", "+42", "+0", "00" 거절
+        }
+        digits.parse().ok().map(JobId)
     }
 }
 
@@ -106,10 +112,6 @@ pub struct CreateJobRequest {
 }
 
 impl CreateJobRequest {
-    // fn ensure(condition: bool, err: ApiError) -> Result<(), ApiError> {
-    //     if condition { Ok(()) } else { Err(err) }
-    // }
-
     /// DB에 넣기 전에 요청을 검사한다. 파일이 실제로 있는지는 보지 않는다 (실행할 때 input_missing).
     pub fn validate(&self) -> Result<(), ApiError> {
         // - file: 형식만 검사한다. 검사 대상은 resolve_input_path의 두 번째 인자(input_key)이고,
@@ -117,7 +119,8 @@ impl CreateJobRequest {
         // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
         // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
         //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
-        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidPath)?;
+        resolve_input_path(Path::new("/"), &self.file)
+            .map_err(|_| ApiError::InvalidPath)?;
 
         if self.contains.is_empty() {
             return Err(ApiError::EmptyPattern);
@@ -138,6 +141,76 @@ impl CreateJobRequest {
         //     self.file.chars().count() <= 255 && self.contains.chars().count() <= 255,
         //     ApiError::FieldTooLong
         // )?;
+
+        Ok(())
+    }
+
+    /// --- use .then_some()
+    pub fn validate_v1(&self) -> Result<(), ApiError> {
+        // - file: 형식만 검사한다. 검사 대상은 resolve_input_path의 두 번째 인자(input_key)이고,
+        //   첫 번째 인자(기준 디렉터리)는 결과 경로에만 쓰이므로 아무 경로나 넘긴다.
+        // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
+        // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
+        //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
+        resolve_input_path(Path::new("/"), &self.file)
+            .map_err(|_| ApiError::InvalidPath)?;
+
+        self.contains.is_empty()
+            .then_some(ApiError::EmptyPattern)
+            .map_or(Ok(()), Err)?;
+
+        self.contains.contains('\n')
+            .then_some(ApiError::PatternHasNewline)
+            .map_or(Ok(()), Err)?;
+
+        if self.file.chars().count() > 255 || self.contains.chars().count() > 255 {
+            return Err(ApiError::FieldTooLong);
+        }
+
+        Ok(())
+    }
+
+    // -- validate_v2 helper
+    fn ensure(condition: bool, err: ApiError) -> Result<(), ApiError> {
+        if condition { Ok(()) } else { Err(err) }
+    }
+
+    /// --- use ensure()
+    pub fn validate_v2(&self) -> Result<(), ApiError> {
+        // - file: 형식만 검사한다. 검사 대상은 resolve_input_path의 두 번째 인자(input_key)이고,
+        //   첫 번째 인자(기준 디렉터리)는 결과 경로에만 쓰이므로 아무 경로나 넘긴다.
+        // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
+        // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
+        //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
+        resolve_input_path(Path::new("/"), &self.file)
+            .map_err(|_| ApiError::InvalidPath)?;
+
+        CreateJobRequest::ensure(!self.contains.is_empty(), ApiError::EmptyPattern)?;
+
+        CreateJobRequest::ensure(!self.contains.contains('\n'), ApiError::PatternHasNewline)?;
+
+        CreateJobRequest::ensure(
+            self.file.chars().count() <= 255 && self.contains.chars().count() <= 255,
+            ApiError::FieldTooLong
+        )?;
+
+        Ok(())
+    }
+
+    // -- rule list
+    pub fn validate_v3(&self) -> Result<(), ApiError> {
+        let rules = [
+            (self.contains.is_empty(), ApiError::EmptyPattern),
+            (self.contains.contains('\n'), ApiError::PatternHasNewline),
+            (self.file.chars().count() > 255 || self.contains.chars().count() > 255, ApiError::FieldTooLong),
+        ];
+        
+        resolve_input_path(Path::new("/"), &self.file)
+            .map_err(|_| ApiError::InvalidJobId)?;
+
+        if let Some((_, err)) = rules.into_iter().find(|(failed, _)| *failed) {
+            return Err(err);
+        }
 
         Ok(())
     }
