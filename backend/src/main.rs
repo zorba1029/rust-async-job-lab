@@ -2,6 +2,7 @@ mod analyzer;
 mod api;
 mod clock;
 mod error;
+mod manager;
 mod model;
 mod probe;
 mod repository;
@@ -40,10 +41,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 입력 로그 디렉터리. compose가 ./backend/fixtures를 read-only로 mount한 경로를 넘겨준다.
     let input_dir = std::path::PathBuf::from(std::env::var("INPUT_DIR")?);
 
-    let app = api::router(api::AppState { pool, input_dir });
+    // 4주차: Job Manager. 서버가 살아 있는 동안 도는 Tokio task 하나다.
+    let manager_config = manager::ManagerConfig {
+        max_running: env_or("MAX_RUNNING_JOBS", 2)?,
+        poll_interval: Duration::from_secs(1),
+        // Docker는 컨테이너마다 hostname을 붙인다. 9주차 복구에서 "누가 실행하던 Job인가"를 구분한다.
+        owner_id: std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_owned()),
+        input_dir: input_dir.clone(),
+        analyze_options: analyzer::AnalyzeOptions {
+            chunk_bytes: env_or("JOB_CHUNK_BYTES", analyzer::DEFAULT_CHUNK_BYTES)?,
+            chunk_delay: Duration::from_millis(env_or("JOB_CHUNK_DELAY_MS", 0)?),
+            ..Default::default()
+        },
+        debug_panic_pattern: std::env::var("JOB_DEBUG_PANIC_PATTERN")
+            .ok()
+            .filter(|p| !p.is_empty()),
+    };
+    let (job_manager, manager_handle) = manager::new(manager_config, pool.clone());
+    // JoinHandle을 버리면 task는 detach되어 계속 돈다. Manager는 서버와 수명이 같으므로 괜찮다 (10주차에 종료 연결).
+    tokio::spawn(job_manager.run());
+
+    let app = api::router(api::AppState {
+        pool,
+        input_dir,
+        manager: manager_handle,
+    });
 
     let listener = TcpListener::bind("0.0.0.0:3000").await?;
     println!("Listening on {}", listener.local_addr()?);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// 환경 변수를 읽어 파싱한다. 없거나 비어 있으면 기본값, 형식이 틀리면 시작 시 오류로 끝낸다.
+fn env_or<T>(name: &str, default: T) -> Result<T, Box<dyn std::error::Error>>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .map_err(|e| format!("{name}={v:?}: {e}").into()),
+        _ => Ok(default),
+    }
 }

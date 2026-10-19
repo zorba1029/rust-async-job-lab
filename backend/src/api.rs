@@ -13,6 +13,7 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use crate::clock::with_kst_offset;
 use crate::error::ApiError;
+use crate::manager::ManagerHandle;
 use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
 use crate::probe::Probe;
 use crate::repository::{self, JobRow, NewJob};
@@ -28,12 +29,20 @@ pub struct AppState {
     pub pool: MySqlPool,
     /// 입력 로그 디렉터리 (INPUT_DIR, compose: ./backend/fixtures → /data/input read-only)
     pub input_dir: PathBuf,
+    /// Job Manager에게 통지를 보내는 손잡이 (4주차)
+    pub manager: ManagerHandle,
 }
 
 // 기존 handler는 State<MySqlPool>을 그대로 쓸 수 있다. axum이 AppState에서 pool만 꺼내 준다.
 impl FromRef<AppState> for MySqlPool {
     fn from_ref(state: &AppState) -> Self {
         state.pool.clone()
+    }
+}
+
+impl FromRef<AppState> for ManagerHandle {
+    fn from_ref(state: &AppState) -> Self {
+        state.manager.clone()
     }
 }
 
@@ -369,6 +378,7 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
 /// 202는 Queued 레코드가 commit된 뒤에만 반환한다 (계획서 §3, §6).
 async fn create_job(
     State(pool): State<MySqlPool>,
+    State(manager): State<ManagerHandle>,
     // Json<T>를 바로 받으면 본문이 잘못됐을 때 axum이 text/plain으로 거절한다.
     // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
     payload: Result<Json<CreateJobRequest>, JsonRejection>,
@@ -398,6 +408,12 @@ async fn create_job(
     };
 
     let ret_job = repository::insert_queued(&pool, &new_job).await?;
+
+    // commit 뒤에 Manager에게 알린다. 기다리지 않는 try_send라 실패해도 202는 그대로다 (DB가 기준, 1초 tick).
+    // insert_queued 앞에 두면 Manager가 DB를 볼 때 아직 commit 전이라 헛걸음이 될 수 있다.
+    // 관찰: 통지 없음 909ms → 통지 9ms (접수 → 시작).
+    // let _ = &manager;
+    manager.notify_queued(ret_job);
 
     Ok((
         StatusCode::ACCEPTED,
@@ -429,13 +445,16 @@ async fn read_job(
         .await?
         .ok_or(ApiError::JobNotFound)?;
 
-    let job_view = job_view(fetched_job)?;
+    // 4주차: 성공한 Job만 job_results에 확정 결과가 있다.
+    let result = repository::get_result(&pool, job_id).await?;
+
+    let job_view = job_view(fetched_job, result)?;
 
     Ok(Json(job_view))
 }
 
 /// DB 행 → 응답 본문. status 문자열이 모르는 값이면 CorruptRow(500).
-fn job_view(row: JobRow) -> Result<JobView, ApiError> {
+fn job_view(row: JobRow, result: Option<Stats>) -> Result<JobView, ApiError> {
     let status = JobStatus::parse(&row.status).ok_or(ApiError::CorruptRow)?;
     Ok(JobView {
         job_id: JobId(row.id).to_external(),
@@ -453,5 +472,6 @@ fn job_view(row: JobRow) -> Result<JobView, ApiError> {
         updated_at: with_kst_offset(row.updated_at),
         cancel_requested: row.cancel_requested,
         error_code: row.error_code,
+        result,
     })
 }

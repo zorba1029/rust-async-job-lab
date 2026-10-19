@@ -49,7 +49,7 @@ impl<F: Future> Future for Probe<F> {
         //
         // label, polls, Pending/Ready, 두 시간, thread ID를 출력한다.
         println!(
-            "label={} polls={} state={} total_ms={} poll_call_us={} thread={:?}",
+            "label={} polls={} state={} total_ms={}ms poll_call_us={}us thread={:?}",
             me.label,
             me.polls,
             match poll {

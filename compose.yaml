@@ -55,6 +55,11 @@ services:
     environment:
       <<: *db-env
       INPUT_DIR: /data/input
+      # 4주차 Job Manager 설정. 값이 없으면 오른쪽 기본값을 쓴다 (.env에서 바꿀 수 있다).
+      MAX_RUNNING_JOBS: ${MAX_RUNNING_JOBS:-2}         # 동시에 실행하는 Job 수 N (worker thread 수와 별개)
+      JOB_CHUNK_BYTES: ${JOB_CHUNK_BYTES:-65536}       # 파일을 읽는 단위
+      JOB_CHUNK_DELAY_MS: ${JOB_CHUNK_DELAY_MS:-0}     # 실험용: 청크마다 쉬는 시간 (0이면 지연 없음)
+      JOB_DEBUG_PANIC_PATTERN: ${JOB_DEBUG_PANIC_PATTERN:-}  # 실험용: contains가 이 값이면 Job task가 panic
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
@@ -62,7 +67,7 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    command: sh -c "cargo install cargo-watch --locked && cargo watch --poll -x run"
+    command: sh -c "cargo install cargo-watch --locked && cargo watch --poll -w src -w migrations -w Cargo.toml -w build.rs -x run"
 
 volumes:
   cargo-cache:

@@ -19,11 +19,11 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/clock.rs` | 서비스 시각 기준(KST): `now_kst`, `with_kst_offset` | ✅ 3주차 |
 | `src/analyzer.rs` | 파일 읽기와 통계 계산 | 🔶 |
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
-| `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001 |
+| `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001, 0002 |
 | `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
 | `src/repository.rs` | SQL 접근 | ✅ 3주차 |
 | `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
-| `src/manager.rs` | 접수, 대기열, task 추적 | ⬜ 4주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적 | ✅ 4주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
 ## Job 상태 전이
@@ -216,29 +216,71 @@ queued ──► running ──► succeeded
 
 ---
 
-## 4주차 — Job Manager와 실행 ⬜ ← 다음 시작점
+## 4주차 — Job Manager와 실행 ✅
 
-**목표:** Manager와 Job task를 분리합니다. Queued를 골라 Running으로 바꾸고 분석한 뒤, 결과와 Succeeded를 같은 transaction으로 저장합니다.
+**목표:** Manager가 DB의 Queued를 골라 Running으로 바꾸고, Job task에서 분석한 뒤 결과와 Succeeded를 한 transaction으로 저장합니다.
 
 **의미:** HTTP 요청이 끝나도 작업이 계속되는 구조입니다. HTTP 연결 task와 Job task가 다르다는 것을 코드로 구분합니다.
 
-| 구성 요소 | 입력 | 기능 | 출력 |
+```
+POST /jobs ─ commit ─► 202 (요청 끝)
+     └─ notify_queued ─► Manager::run 루프 (서버 시작 때 spawn한 task 1개)
+                          ├─ start_ready_jobs: 자리(N)가 있으면 claim_next_queued (queued → running)
+                          ├─ spawn_job: JoinSet에 run_job 등록
+                          └─ on_task_done: 완료·panic 수집 (panic이면 failed task_panicked)
+run_job: resolve_input_path → analyze_file → finish_succeeded / finish_failed
+```
+
+결정: 채널 통지 + 1초마다 DB 확인, 결과는 `job_results`(0002), 실험용 지연은 환경 변수(`JOB_CHUNK_BYTES`, `JOB_CHUNK_DELAY_MS`), panic 실험은 `JOB_DEBUG_PANIC_PATTERN`, cargo watch는 `src`·`migrations`·`Cargo.toml`·`build.rs`만 감시
+
+| 함수 | 입력 | 기능 | 출력 |
 |---|---|---|---|
-| Manager (Tokio task) | 명령 채널(`mpsc`) | DB에서 Queued 선택 → 조건부 UPDATE로 Running 전이 → Job task spawn → `JoinSet`으로 완료·panic 수집 | 상태 전이 기록 |
-| Job task | Job ID, `JobSpec` | 2주차 분석 함수 실행 | `Stats` / 오류 |
-| 결과 저장 | Job ID, `Stats` | `job_results` INSERT + `status='succeeded'`를 한 transaction으로 | commit |
-| `0002` migration | — | `job_results` (`job_id` PK이자 FK, 최종 집계) | 스키마 |
+| `repository::claim_next_queued` | pool, owner_id, now | 오래된 Queued 1개 SELECT → `UPDATE … WHERE id=? AND status='queued' AND version=?` | `Some(ClaimedJob)` / `None`(없음 또는 경합에서 짐) |
+| `repository::finish_succeeded` | `ClaimedJob`, `Stats`, now | tx: `running → succeeded` UPDATE(진행 컬럼도) → `job_results` INSERT → commit | `true` / `false`(다른 경로가 먼저 바꿈) |
+| `repository::finish_failed` | id, version, error_code, now | `running → failed` UPDATE | `true` / `false` |
+| `repository::get_result` | id | `job_results` 조회 | `Option<Stats>` |
+| `manager::run_job` | `ClaimedJob`(소유), `JobContext`(소유) | 경로 확정 → 분석 → 최종 저장 → 로그 | `()` |
+| `Manager::start_ready_jobs` | — | `running.len() < max_running`인 동안 claim → spawn | — |
+| `Manager::on_task_done` | `join_next_with_id` 결과 | 정상이면 `tasks`에서 제거, panic이면 `finish_failed(…, "task_panicked")` | — |
+| `Manager::run` | 통지 채널, tick, JoinSet | `start_ready_jobs` 후 `select!`로 세 사건 대기 | 끝나지 않음 |
+| `create_job` | — | commit 뒤 `manager.notify_queued(id)` | 202 그대로 |
 
-- [ ] `UPDATE jobs SET status='running', version=version+1, started_at=? WHERE id=? AND status='queued' AND version=?`
-- [ ] 분석 중 DB 연결·transaction을 붙잡지 않음
-- [ ] worker thread 수(W)와 동시 실행 수(N)를 독립적으로 설정
-- [ ] panic이 나도 Manager와 다른 Job은 계속 동작
+### 4-1. 준비 (Claude)
+- [x] `0002_create_job_results.sql`, `manager.rs`(설정, 명령 채널, `ManagerHandle`, `JobContext`, `spawn_job`), `main.rs`(환경 변수 → `ManagerConfig`, Manager spawn), `AppState.manager`, `JobView.result`, compose 환경 변수와 cargo watch 감시 대상
 
-**완료 기준:** 요청 종료 후에도 작업이 계속되고 완료·panic을 수집합니다. `Send`와 `'static` 제약을 소유권 관점에서 설명합니다.
+### 4-2. SQL (`repository.rs`)
+- [x] `claim_next_queued`, `finish_succeeded`, `finish_failed`, `get_result`
+
+### 4-3. Job task (`manager.rs::run_job`)
+- [x] 경로 확정 → `analyze_file` → 최종 저장, 실험용 panic
+
+### 4-4. Manager 루프 (`manager.rs`)
+- [x] `start_ready_jobs`, `on_task_done`, `run`(`select!`)
+- [x] `create_job`에서 `notify_queued`
+
+### 4-5. 실험 (직접 Docker)
+
+설정: `JOB_CHUNK_BYTES=50`, `JOB_CHUNK_DELAY_MS=500` (Job 하나 약 8.5초), N=2, W=2
+
+| 실험 | 결과 |
+|---|---|
+| 쌓여 있던 `job-1`~`job-7` | Manager가 뜨자 **통지 없이** DB만 보고 74ms 안에 순서대로 처리. 모두 `version 2`, `owner_id` = 컨테이너 hostname |
+| 통지 효과 | 접수 → 시작: 통지 없음 909ms(tick) / 통지 9ms / 자리 대기 후 앞 Job 종료 7ms 뒤(task 완료) |
+| A. 요청 종료 후 | 접수 0.04초, 1초 시점 `running`, **분석 도중 `/ready` 200**(pool 크기 1), 8.57초 뒤 `succeeded` + `result` |
+| B. 동시 3개 (N=2) | 1초: 2개 `running` + 1개 `queued`. 앞 둘 종료(08.957) 7ms 뒤 셋째 시작(08.964). 전체 약 17.1초 |
+| C. 없는 파일 | 접수 202 → 실행 시 `failed` `input_missing` (5ms) |
+| D. panic | `__panic__` Job 3ms 만에 `failed` `task_panicked`, 같이 넣은 Job은 영향 없이 `succeeded` |
+| Manager 자체 panic (구현 전 `todo!`) | 서버는 계속 동작, 그러나 `JoinHandle`을 버려 아무도 모르고 Job은 `queued`로 남음 |
+
+- [ ] W와 N 분리 확인 (`MAX_RUNNING_JOBS=10`, worker 2개로 10개 동시 진행) — 아직 하지 않음
+
+자세한 기록과 스스로 답해 볼 질문: [`notes/week-04.md`](../notes/week-04.md)
+
+**완료 기준:** 요청 종료 후에도 작업이 계속되고 완료·panic을 수집합니다. `Send`와 `'static` 제약을 소유권 관점에서 설명하며 transaction을 분석 전체 동안 보유하지 않습니다.
 
 ---
 
-## 5주차 — 한도 분리 ⬜
+## 5주차 — 한도 분리 ⬜ ← 다음 시작점
 
 | | 내용 |
 |---|---|
@@ -335,6 +377,10 @@ queued ──► running ──► succeeded
 | `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후. 2-4는 작은 파일만 사용) | 필요할 때 |
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `insert_queued`의 `Probe`(tx.begin/insert/commit) — 관찰용으로 남겨 둠. 로그가 많아지면 제거 | 필요할 때 |
+| Manager 자체 panic 감시: `JoinHandle`을 버려서 Manager가 죽어도 모름. 감시하거나 프로세스를 내릴지 | 10주차 |
+| `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 | 9주차 복구 |
+| 많은 Job이 동시에 끝나면 pool 크기 1에서 결과 저장이 줄을 섬 (N과 P) | 5주차 |
+| `model.rs`의 `validate_v1`~`v3`, `ensure` 실험 코드 (쓰이지 않음 경고) | 정리할 때 |
 | 404·405 같은 router 단계 응답은 `{"error": ...}` 형식이 아님 → fallback으로 통일할지 | 필요할 때 |
 | 실험 2(MySQL 정지 중 접수)의 오류 원인(DNS 실패/연결 거부)과 응답 시간 기록 | 8주차 DB 장애 때 |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |

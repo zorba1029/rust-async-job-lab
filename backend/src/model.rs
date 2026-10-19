@@ -119,8 +119,7 @@ impl CreateJobRequest {
         // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
         // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
         //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
-        resolve_input_path(Path::new("/"), &self.file)
-            .map_err(|_| ApiError::InvalidPath)?;
+        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidPath)?;
 
         if self.contains.is_empty() {
             return Err(ApiError::EmptyPattern);
@@ -152,14 +151,15 @@ impl CreateJobRequest {
         // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
         // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
         //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
-        resolve_input_path(Path::new("/"), &self.file)
-            .map_err(|_| ApiError::InvalidPath)?;
+        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidPath)?;
 
-        self.contains.is_empty()
+        self.contains
+            .is_empty()
             .then_some(ApiError::EmptyPattern)
             .map_or(Ok(()), Err)?;
 
-        self.contains.contains('\n')
+        self.contains
+            .contains('\n')
             .then_some(ApiError::PatternHasNewline)
             .map_or(Ok(()), Err)?;
 
@@ -182,8 +182,7 @@ impl CreateJobRequest {
         // - contains: 비었거나 '\n'이 있으면 거절 ('\n'으로 자른 행에는 '\n'이 없어 절대 매칭되지 않는다).
         // - 길이: VARCHAR(255)는 "문자" 수다. len()은 바이트라 한글 255자(765바이트)를 잘못 거절한다.
         //   이 검사가 없으면 MySQL이 INSERT를 거절해 400이 아니라 503이 된다.
-        resolve_input_path(Path::new("/"), &self.file)
-            .map_err(|_| ApiError::InvalidPath)?;
+        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidPath)?;
 
         CreateJobRequest::ensure(!self.contains.is_empty(), ApiError::EmptyPattern)?;
 
@@ -191,7 +190,7 @@ impl CreateJobRequest {
 
         CreateJobRequest::ensure(
             self.file.chars().count() <= 255 && self.contains.chars().count() <= 255,
-            ApiError::FieldTooLong
+            ApiError::FieldTooLong,
         )?;
 
         Ok(())
@@ -202,11 +201,13 @@ impl CreateJobRequest {
         let rules = [
             (self.contains.is_empty(), ApiError::EmptyPattern),
             (self.contains.contains('\n'), ApiError::PatternHasNewline),
-            (self.file.chars().count() > 255 || self.contains.chars().count() > 255, ApiError::FieldTooLong),
+            (
+                self.file.chars().count() > 255 || self.contains.chars().count() > 255,
+                ApiError::FieldTooLong,
+            ),
         ];
-        
-        resolve_input_path(Path::new("/"), &self.file)
-            .map_err(|_| ApiError::InvalidJobId)?;
+
+        resolve_input_path(Path::new("/"), &self.file).map_err(|_| ApiError::InvalidJobId)?;
 
         if let Some((_, err)) = rules.into_iter().find(|(failed, _)| *failed) {
             return Err(err);
@@ -239,6 +240,8 @@ pub struct JobView {
     pub updated_at: DateTime<FixedOffset>,
     pub cancel_requested: bool,
     pub error_code: Option<String>,
+    /// 확정 결과 (job_results). succeeded일 때만 있다. progress와 달리 commit된 최종값이다.
+    pub result: Option<Stats>,
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 use chrono::NaiveDateTime;
 use sqlx::MySqlPool;
 
+use crate::analyzer::Stats;
 use crate::model::{JobId, JobStatus};
 use crate::probe::Probe;
 
@@ -94,4 +95,180 @@ pub async fn get_job(pool: &MySqlPool, id: JobId) -> Result<Option<JobRow>, sqlx
     .await?;
 
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// 4주차: 실행 상태 전이와 결과
+//
+// 모든 상태 변경은 "기대하는 status와 version"을 WHERE에 건 조건부 UPDATE로 한다.
+// rows_affected == 0이면 다른 경로(나중의 취소, 복구 등)가 먼저 바꾼 것이므로 이 경로는 물러난다.
+// 최종 상태는 한 번만 확정된다 (계획서 §8 불변 조건).
+// ---------------------------------------------------------------------------
+
+/// Manager가 Running으로 바꾼 Job. Job task가 소유해서 가져간다 ('static이어야 하므로 &str이 아닌 String).
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub id: JobId,
+    pub input_key: String,
+    pub contains: String,
+    /// Running으로 바꾼 뒤의 version. 최종 저장의 WHERE 조건에 쓴다.
+    pub version: u32,
+}
+
+/// 가장 오래된 Queued 하나를 Running으로 바꾼다. 없거나 경합에서 졌으면 Ok(None).
+// - 1) 가장 오래된 Queued를 읽고(idx_jobs_status_created: status 등호 + created_at 정렬, PK가 포함돼 id 순까지)
+//   2) "그 version일 때만" Running으로 바꾼다. 1과 2 사이에 누가 바꿨다면 rows_affected == 0이 되어 물러난다.
+//   그래서 SELECT … FOR UPDATE나 transaction 없이도 같은 Job을 두 번 시작하지 않는다 (낙관적 동시성).
+// - 돌려주는 version은 UPDATE 뒤의 값(+1)이다. 최종 저장의 WHERE version = ? 조건에 이 값을 쓴다.
+// - 관찰: 0 → 1 → 2 (claim, finish). owner_id는 컨테이너 hostname.
+pub async fn claim_next_queued(
+    pool: &MySqlPool,
+    owner_id: &str,
+    now: NaiveDateTime,
+) -> Result<Option<ClaimedJob>, sqlx::Error> {
+    let job_row = sqlx::query_as::<_, (u64, String, String, u32)>(
+        "SELECT id, input_key, contains, version 
+             FROM jobs 
+             WHERE status = 'queued' 
+             ORDER BY created_at, id 
+             LIMIT 1 ",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let job_tuple = match job_row {
+        Some(job_tuple) => job_tuple,
+        None => return Ok(None),
+    };
+
+    let update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET status = 'running', version = version + 1, started_at = ?, owner_id = ?, updated_at = ?
+             WHERE id = ? AND status = 'queued' AND version = ?"
+        )
+        .bind(now)
+        .bind(owner_id)
+        .bind(now)
+        .bind(job_tuple.0)
+        .bind(job_tuple.3)
+        .execute(pool)
+        .await?;
+
+    if update_ret.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    let claim_job = Some(ClaimedJob {
+        id: JobId(job_tuple.0),
+        input_key: job_tuple.1,
+        contains: job_tuple.2,
+        version: job_tuple.3 + 1,
+    });
+
+    Ok(claim_job)
+}
+
+/// 분석 결과를 확정한다: running → succeeded와 job_results INSERT를 한 transaction으로.
+/// Ok(false)면 이미 다른 경로가 상태를 바꿔서 아무것도 쓰지 않은 것이다.
+// - UPDATE와 INSERT가 한 transaction이라 "succeeded"와 "결과 행"은 함께 생기거나 함께 없다.
+//   두 쿼리 모두 execute(&mut *tx)여야 한다. execute(pool)이면 다른 연결에서 따로 commit되고,
+//   pool 크기 1에서는 tx가 쥔 연결을 자기 자신이 기다려 PoolTimedOut이 된다.
+// - UPDATE를 먼저 한다: running이 아니면(누가 먼저 바꿈) 결과를 쓰기 전에 Ok(false)로 물러난다.
+//   INSERT를 먼저 하면 그 경우 이미 쓴 결과 행을 되돌려야 한다 (여기서는 tx가 drop되며 rollback).
+// - 이 transaction은 분석이 끝난 뒤에만 연다. 분석 내내 열어 두면 그동안 연결을 독점한다 (pool 크기 1이면 /ready도 503).
+pub async fn finish_succeeded(
+    pool: &MySqlPool,
+    job: &ClaimedJob,
+    stats: Stats,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET status = 'succeeded', version = version + 1, finished_at = ?, updated_at = ?,
+                 bytes_read = ?, lines_scanned = ?, matching_lines = ? 
+             WHERE id = ? AND status = 'running' AND version = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(stats.bytes_read)
+    .bind(stats.lines_scanned)
+    .bind(stats.matching_lines)
+    .bind(job.id.0)
+    .bind(job.version)
+    .execute(&mut *tx)
+    .await?;
+
+    if update_ret.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    let _ = sqlx::query(
+        "INSERT INTO job_results (job_id, bytes_read, lines_scanned, matching_lines, created_at) 
+             VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(job.id.0)
+    .bind(stats.bytes_read)
+    .bind(stats.lines_scanned)
+    .bind(stats.matching_lines)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(true)
+}
+
+/// running → failed. error_code는 기계용 코드 (input_missing, invalid_utf8, task_panicked ...).
+// - 문장 하나라 transaction은 필요 없다 (UPDATE 자체가 원자적).
+// - Job task(run_job)와 Manager(on_task_done, panic)가 함께 쓴다.
+pub async fn finish_failed(
+    pool: &MySqlPool,
+    job_id: JobId,
+    version: u32,
+    error_code: &str,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET status = 'failed', version = version + 1, finished_at = ?, updated_at = ?, error_code = ?
+             WHERE id = ? AND status = 'running' AND version = ?"
+        )
+        .bind(now)
+        .bind(now)
+        .bind(error_code)
+        .bind(job_id.0)
+        .bind(version)
+        .execute(pool)
+        .await?;
+
+    if update_ret.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+/// 확정 결과. 성공한 Job만 행이 있다.
+// - tuple로 받는다 (순서로 짝지음). JobRow로 받으면 행이 있을 때만 ColumnNotFound가 나서
+//   succeeded Job의 조회만 503이 된다 — 행이 없으면 디코딩하지 않아 정상처럼 보인다.
+pub async fn get_result(pool: &MySqlPool, job_id: JobId) -> Result<Option<Stats>, sqlx::Error> {
+    let job_row = sqlx::query_as::<_, (u64, u64, u64)>(
+        "SELECT bytes_read, lines_scanned, matching_lines 
+             FROM job_results 
+             WHERE job_id = ?",
+    )
+    .bind(job_id.0)
+    .fetch_optional(pool)
+    .await?;
+
+    // let stats = job_row.map(|job| {
+    let stats = job_row.map(|(bytes_read, lines_scanned, matching_lines)| Stats {
+        bytes_read,
+        lines_scanned,
+        matching_lines,
+    });
+
+    Ok(stats)
 }
