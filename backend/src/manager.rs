@@ -118,7 +118,6 @@ impl Manager {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            // let _ = &mut tick;
             self.start_ready_jobs().await;
             tokio::select! {
                 cmd = self.rx.recv() => {

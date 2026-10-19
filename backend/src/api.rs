@@ -412,7 +412,6 @@ async fn create_job(
     // commit 뒤에 Manager에게 알린다. 기다리지 않는 try_send라 실패해도 202는 그대로다 (DB가 기준, 1초 tick).
     // insert_queued 앞에 두면 Manager가 DB를 볼 때 아직 commit 전이라 헛걸음이 될 수 있다.
     // 관찰: 통지 없음 909ms → 통지 9ms (접수 → 시작).
-    // let _ = &manager;
     manager.notify_queued(ret_job);
 
     Ok((
