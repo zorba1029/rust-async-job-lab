@@ -4,6 +4,7 @@
 // 실행 (repo root에서):
 //   cargo run --manifest-path backend/Cargo.toml --example poll_chain            # 전체
 //   cargo run --manifest-path backend/Cargo.toml --example poll_chain -- 3       # 시나리오 3만
+//   (backend/에서는) cargo run --example poll_chain -- 7
 //
 // 시나리오
 //   1. 미니 executor: runtime이 poll 반환값으로 하는 일 (tokio 없이)
@@ -12,6 +13,7 @@
 //   4. join!: 한 번의 poll 안에서 자식 둘을 poll
 //   5. spawn: 경계가 끊긴다 (별도 task, JoinHandle은 또 다른 Future)
 //   6. 실수: waker를 등록하지 않고 Pending → 영원히 안 깨어남
+//   7. 6을 고친 버전: waker를 복제해 저장하고, 완료한 쪽이 wake()
 
 use std::{
     cell::Cell,
@@ -58,14 +60,14 @@ impl<F: Future> Future for Trace<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let me = self.get_mut();
         me.polls += 1;
-        println!("{}→ poll {} (#{})", indent(), me.label, me.polls);
+        println!("Trace: |{}→ poll {} (#{})", indent(), me.label, me.polls);
 
         DEPTH.with(|d| d.set(d.get() + 1));
         let poll = me.inner.as_mut().poll(cx); // 받은 cx를 그대로 내려보낸다
         DEPTH.with(|d| d.set(d.get() - 1));
 
         let state = if poll.is_ready() { "Ready" } else { "Pending" };
-        println!("{}← {} returns {} to its caller", indent(), me.label, state);
+        println!("Trace: |{}← {} returns {} to its caller", indent(), me.label, state);
         poll // 내 caller(나를 .await한 상태머신 또는 executor)에게 그대로 돌려준다
     }
 }
@@ -108,11 +110,12 @@ impl Future for Delay {
             }));
             let s2 = s.clone();
             thread::spawn(move || {
+                //-- long-time job을 simulate
                 thread::sleep(dur);
                 let mut g = s2.lock().unwrap();
                 g.done = true;
                 if let Some(w) = g.waker.take() {
-                    println!("    [외부 스레드] {name} 완료 → waker.wake()");
+                    println!("Delay: [2]   [외부 스레드] {name} 완료 -> waker.wake()");
                     w.wake();
                 }
             });
@@ -121,12 +124,12 @@ impl Future for Delay {
 
         let mut g = shared.lock().unwrap();
         if g.done {
-            println!("{}[leaf {name}] 완료됨 → Ready", indent());
+            println!("Delay: [3] {}[LEAF {name}] 완료됨 -> Ready", indent());
             Poll::Ready(name)
         } else {
             // 핵심: Pending을 반환하기 전에 반드시 waker를 등록해 둔다.
+            println!("Delay: [1] {}[LEAF {name}] 아직 -> waker 등록 후 Pending", indent());
             g.waker = Some(cx.waker().clone());
-            println!("{}[leaf {name}] 아직 → waker 등록 후 Pending", indent());
             Poll::Pending
         }
     }
@@ -144,6 +147,7 @@ struct ThreadWaker {
 impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
         *self.woken.lock().unwrap() = true;
+        println!("          ** [ThreadWaker]::wake() --> cv.notify_one()");
         self.cv.notify_one();
     }
 }
@@ -158,21 +162,22 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(&waker);
 
     loop {
-        println!("[executor] 최상위 future를 poll");
+        println!("[Executor] ---- 최상위 future를 poll ----");
         match fut.as_mut().poll(&mut cx) {
             // 반환값의 최종 소비자는 여기다.
             Poll::Ready(v) => {
-                println!("[executor] Ready 받음 → 결과 반환, 끝");
+                println!("[executor] Ready 받음 -> 결과 반환, 끝");
                 return v;
             }
             Poll::Pending => {
-                println!("[executor] Pending 받음 → wake()될 때까지 잠듦");
+                println!("[Executor] Pending 받음 → wake()될 때까지 잠듦");
                 let mut woken = tw.woken.lock().unwrap();
                 while !*woken {
+                    println!("[Executor] tw.cv.wait() <-- cond_var waiting for notify");
                     woken = tw.cv.wait(woken).unwrap();
                 }
                 *woken = false;
-                println!("[executor] 깨어남 → 다시 poll");
+                println!("[Executor] 깨어남 -> 다시 poll");
             }
         }
     }
@@ -180,8 +185,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 fn scenario1() {
     println!("\n===== 1. 미니 executor (tokio 없음) =====");
-    let out = block_on(Trace::new("task", async {
-        let a = Trace::new("leaf", delay("A", 100)).await;
+    let out = block_on(Trace::new("TASK", async {
+        let a = Trace::new("LEAF", delay("A", 100)).await;
         format!("got {a}")
     }));
     println!("결과: {out}");
@@ -192,17 +197,17 @@ fn scenario1() {
 // ---------------------------------------------------------------------------
 
 async fn mid() -> &'static str {
-    Trace::new("leaf", delay("A", 100)).await
+    Trace::new("LEAF", delay("A", 100)).await
 }
 
 async fn outer() -> String {
-    let v = Trace::new("mid", mid()).await;
+    let v = Trace::new("MID", mid()).await;
     format!("outer got {v}")
 }
 
 async fn scenario2() {
     println!("\n===== 2. 3단 중첩: task → outer → mid → leaf =====");
-    let out = Trace::new("outer", outer()).await;
+    let out = Trace::new("OUTER", outer()).await;
     println!("결과: {out}");
 }
 
@@ -244,8 +249,8 @@ async fn scenario4() {
 
 async fn scenario5() {
     println!("\n===== 5. spawn: 별도 task =====");
-    let out = Trace::new("parent", async {
-        let handle = tokio::spawn(Trace::new("child-task", delay("C", 50)));
+    let out = Trace::new("PARENT", async {
+        let handle = tokio::spawn(Trace::new("CHILD-TASK", delay("C", 50)));
         // handle(JoinHandle)도 Future다. parent는 child를 직접 poll하지 않고
         // JoinHandle만 poll한다. child는 runtime이 따로 poll한다.
         Trace::new("JoinHandle", handle).await.unwrap()
@@ -265,7 +270,7 @@ struct Forgetful {
 
 impl Future for Forgetful {
     type Output = ();
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let done = self.done.get_or_insert_with(|| {
             let d = Arc::new(Mutex::new(false));
             let d2 = d.clone();
@@ -280,6 +285,7 @@ impl Future for Forgetful {
             Poll::Ready(())
         } else {
             // 버그: cx.waker()를 아무 데도 저장하지 않고 Pending.
+            let _ = cx.waker();
             Poll::Pending
         }
     }
@@ -289,12 +295,77 @@ async fn scenario6() {
     println!("\n===== 6. 실수: waker 없이 Pending =====");
     let start = std::time::Instant::now();
     let r = tokio::time::timeout(
-        Duration::from_millis(300),
+        Duration::from_millis(1300),
         Trace::new("forgetful", Forgetful { done: None }),
     )
     .await;
     // 300ms에 timeout의 타이머가 (자기 waker로) task를 깨워서야 다시 poll된다.
     // 그때 forgetful이 우연히 Ready를 돌려줄 뿐. timeout이 없었다면 영원히 hang.
+    println!(
+        "결과: {r:?}, 경과 {}ms (실제 완료는 50ms였음)",
+        start.elapsed().as_millis()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 시나리오 7: 6을 고친 버전 — waker를 저장하고, 완료한 쪽이 wake()
+// ---------------------------------------------------------------------------
+
+// done과 waker를 같은 Mutex에 둔다. 따로 두면
+// "poll이 done=false 확인 → 외부가 done=true, waker 없음 → poll이 waker 저장 후 Pending"
+// 순서에서 깨우는 사람이 없어진다 (lost wakeup).
+struct WakeState {
+    done: bool,
+    waker: Option<Waker>,
+}
+
+struct Remembering {
+    state: Option<Arc<Mutex<WakeState>>>,
+}
+
+impl Future for Remembering {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let state = self.state.get_or_insert_with(|| {
+            let s = Arc::new(Mutex::new(WakeState {
+                done: false,
+                waker: None,
+            }));
+            let s2 = s.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                let mut st = s2.lock().unwrap();
+                st.done = true;
+                if let Some(w) = st.waker.take() {
+                    println!("Remembering: [2] ****   [외부 스레드] 50ms: 작업 완료 → 저장된 waker.wake()");
+                    w.wake();  // <-- [*2] ③ task를 실행 대기열에 다시 넣는다
+                }
+            });
+            s
+        });
+        let mut st = state.lock().unwrap();
+        if st.done {
+            println!("Remembering: [3] 완료됨 -> Ready");
+            Poll::Ready(())
+        } else {
+            // cx.waker()는 이번 poll 동안만 유효한 참조. clone해서 소유한 Waker를 남긴다.
+            // poll될 때마다 덮어써서 항상 최신 waker를 들고 있게 한다.
+            println!("Remembering: [1] 아직 -> waker 등록 후 Pending");
+            st.waker = Some(cx.waker().clone()); // <-- [*1] ① 복제해서 ② 외부와 공유하는 곳에 저장
+            Poll::Pending
+        }
+    }
+}
+
+async fn scenario7() {
+    println!("\n===== 7. 고친 버전: waker 저장 후 Pending =====");
+    let start = std::time::Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_millis(300),
+        Trace::new("REMEMBERING", Remembering { state: None }),
+    )
+    .await;
+    // 50ms에 외부 스레드가 wake()하므로 timeout(300ms)을 기다리지 않고 바로 다시 poll된다.
     println!(
         "결과: {r:?}, 경과 {}ms (실제 완료는 50ms였음)",
         start.elapsed().as_millis()
@@ -331,6 +402,9 @@ fn main() {
         }
         if run(6) {
             scenario6().await;
+        }
+        if run(7) {
+            scenario7().await;
         }
     });
 }

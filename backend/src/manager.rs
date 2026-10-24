@@ -119,6 +119,7 @@ impl Manager {
 
         loop {
             self.start_ready_jobs().await;
+            
             tokio::select! {
                 cmd = self.rx.recv() => {
                     match cmd {
@@ -243,7 +244,10 @@ async fn run_job(job: ClaimedJob, ctx: JobContext) {
             format!("succeeded: {stats:?}"),
         ),
         Err(e) => (
-            repository::finish_failed(&ctx.pool, job.id, job.version, e.code(), clock::now_kst()).await,
+            repository::finish_failed(
+                &ctx.pool, job.id, job.version, e.code(), clock::now_kst()
+            )
+            .await,
             format!("failed: {}", e.code()),
         )
     };

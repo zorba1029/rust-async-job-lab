@@ -84,9 +84,9 @@ impl JobId {
     }
 
     /// "job-42" → Some(JobId(42)). 형식이 다르면 None.
+    // "042"와 "+42"도 u64::from_str은 42로 읽는다. 그대로 허용하면 같은 Job이 여러 표기로 흩어진다
+    // (로그 검색, 캐시 키). 다시 to_external로 바꿔 입력과 같을 때만 받아 표기를 하나로 고정한다.
     pub fn parse_external(s: &str) -> Option<JobId> {
-        // "042"와 "+42"도 u64::from_str은 42로 읽는다. 그대로 허용하면 같은 Job이 여러 표기로 흩어진다
-        // (로그 검색, 캐시 키). 다시 to_external로 바꿔 입력과 같을 때만 받아 표기를 하나로 고정한다.
         // --let rest_part = s.strip_prefix("job-")?;
         // --let id = rest_part.parse::<u64>().ok()?;
         // let id = s.strip_prefix("job-")?.parse::<u64>().ok()?;
