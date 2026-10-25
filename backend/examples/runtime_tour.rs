@@ -404,7 +404,7 @@ fn scenario7() {
 
 fn scenario8() {
     println!("\n===== 8. 연결 200개 = task 200개, worker는 2개 =====");
-    const N: usize = 200;
+    const N: usize = 400;
     let rt = runtime(2);
     let m = rt.metrics();
     rt.block_on(async move {
