@@ -272,7 +272,7 @@ run_job: resolve_input_path → analyze_file → finish_succeeded / finish_faile
 | D. panic | `__panic__` Job 3ms 만에 `failed` `task_panicked`, 같이 넣은 Job은 영향 없이 `succeeded` |
 | Manager 자체 panic (구현 전 `todo!`) | 서버는 계속 동작, 그러나 `JoinHandle`을 버려 아무도 모르고 Job은 `queued`로 남음 |
 
-- [ ] W와 N 분리 확인 (`MAX_RUNNING_JOBS=10`, worker 2개로 10개 동시 진행) — 아직 하지 않음
+- [x] W와 N 분리 확인 — 5주차에 N=20, worker 2개로 Job 20개가 동시에 진행 (약 2.68초에 함께 종료)
 
 자세한 기록과 스스로 답해 볼 질문: [`notes/week-04.md`](../notes/week-04.md)
 
@@ -280,7 +280,7 @@ run_job: resolve_input_path → analyze_file → finish_succeeded / finish_faile
 
 ---
 
-## 5주차 — 한도 분리 ⬜ ← 다음 시작점
+## 5주차 — 한도 분리 ✅
 
 | | 내용 |
 |---|---|
@@ -288,15 +288,57 @@ run_job: resolve_input_path → analyze_file → finish_succeeded / finish_faile
 | **기능** | 실행 자리(semaphore 등)를 확보한 뒤 시작, 대기 수가 Q를 넘으면 접수 거절 |
 | **출력** | 정상 202, 포화 **503** |
 
-- [ ] 한도를 환경 변수로 (`DB_MAX_CONNECTIONS` 등 — 1주차 보류 항목)
-- [ ] permit을 누가 들고 있는지와 실제 작업 수명이 일치하는지 검토
-- [ ] pool 부족이 무제한 task 대기로 번지지 않음
+**설계 (A안: Manager가 접수, 계획서 81·219·223행)**
+
+```
+POST /jobs ─ validate ─ manager.admit(req)
+               tx.try_reserve()  ── 자리 없음 → 503 admission_busy   (C)
+               permit.send(Admit{req, reply}) ─► Manager: count_queued >= Q → reply(QueueFull) → 503 queue_full
+               reply.await ◄──────────────────            else insert + commit → reply(Ok(id))
+             202                                          다음 반복 start_ready_jobs가 바로 claim (N)
+```
+
+| 한도 | 환경 변수 (기본) | 지키는 곳 |
+|---|---|---|
+| N 실행 | `MAX_RUNNING_JOBS` (2) | Manager `running.len()` (4주차 그대로) |
+| Q 대기 | `MAX_QUEUED_JOBS` (8) | Manager가 접수할 때 DB queued 수. Manager 한 곳에서만 세므로 경합 없음 |
+| C 접수 대기 | `ADMIT_CHANNEL_CAPACITY` (16) | handler의 `try_reserve` |
+| P pool | `DB_MAX_CONNECTIONS` (4), `DB_ACQUIRE_TIMEOUT_MS` (3000) | sqlx pool. N + Manager + API 조회가 함께 씀 |
+
+준비됨(Claude): tokio `sync` feature, 환경 변수 연결(main.rs, compose.yaml, .env.example), `ApiError::{QueueFull, AdmissionBusy, ManagerUnavailable}`, `AdmitRequest`/`AdmitError`/`ManagerCommand::Admit` 타입.
+
+구현 (TODO 번호 순서):
+- [x] 5주차-0 `repository::count_queued` (covering index `idx_jobs_status_created`, EXPLAIN `Using index`)
+- [x] 5주차-1 `ManagerHandle::admit` (try_reserve → oneshot → send → reply.await)
+- [x] 5주차-2 `Manager::admit` (count → Q 확인 → insert_queued, DB 오류는 `AdmitError::Database`)
+- [x] 5주차-3 `Manager::run`의 Admit 분기 (`Result`를 그대로 `reply.send`, 실패하면 `requester gone` 로그)
+- [x] 5주차-4 `create_job`이 `manager.admit` 사용 (`State(pool)` 제거)
+- [x] 실험: 포화 시 202/503 개수, queued·running 수가 Q·N을 넘지 않음, C 초과
+- [ ] P=1과 P=4 비교 — 하지 않음 (P=4에서는 Job 20개 저장이 21ms로 병목이 아니었음)
+
+- [x] 한도를 환경 변수로 (`DB_MAX_CONNECTIONS` 등 — 1주차 보류 항목)
+- [x] permit을 누가 들고 있는지와 실제 작업 수명이 일치하는지 검토 (채널 permit: reserve~send, oneshot `reply`: Manager가 답할 때까지, 실행 자리: `JoinSet` spawn~join)
+- [ ] pool 부족이 무제한 task 대기로 번지지 않음 — 대기는 N·C·`acquire_timeout`으로 묶여 있지만, P=1이나 N ≫ P 버스트로 확인하지 않음
+
+설정: `JOB_CHUNK_BYTES=64`, `JOB_CHUNK_DELAY_MS=200` (Job 하나 약 2.65초), W=2, P=4
+
+| N | Q | C | 요청 | accepted / busy / queue_full | 관찰 |
+|---|---|---|---|---|---|
+| 2 | 8 | 16 | 30 동시 | 10 / 13 / 7 | 채널에 들어간 17 = C + Manager가 꺼낸 1. busy 비율은 실행마다 다름 |
+| 2 | 8 | 64 | 30 동시 | 10 / 0 / 20 | C > 버스트면 전부 Manager에서 `COUNT(*)` 후 거절 |
+| 2 | 46 | 64 | 30 동시 | 30 / 0 / 0 | 거절 대신 대기 (queued 최대 28/46, 2개씩 15차례) |
+| 20 | 46 | 64 | 30 동시 | 30 / 0 / 0 | 전체 5.38초 (N=2이면 약 39초). W=2로 20개 동시 실행 |
+| 20 | 46 | 64 | 100 (`-P 30`) | 66 / 0 / 34 | 두 번 모두 66 = **N+Q** (결정적 상한) |
+| 20 | 46 | 64 | 100 (0.13초 간격) | 100 / 0 / 0 | queued 최대 1: 도착 속도 ≈ 처리 속도 |
+| 1000 | 200 | 100 | 500 (0.13초 간격) | 500 / 0 / 0 | running 계속 19 = λ(7.1/s) × W(2.65s) (Little의 법칙) |
+
+자세한 기록과 스스로 답해 볼 질문: [`notes/week-05.md`](../notes/week-05.md)
 
 **완료 기준:** 다수 요청에서 실제 실행 수와 backlog 한도가 유지됩니다.
 
 ---
 
-## 6주차 — 진행량 checkpoint와 대기 Job 취소 ⬜
+## 6주차 — 진행량 checkpoint와 대기 Job 취소 ⬜ ← 다음 시작점
 
 | 기능 / API | 입력 | 기능 | 출력 |
 |---|---|---|---|

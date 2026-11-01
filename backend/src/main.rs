@@ -20,8 +20,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // - connect_lazy()는 URL만 검사하고(그래서 async가 아니다) 실제 연결은 첫 acquire()에서 맺는다.
     //   MySQL을 다시 켜면 backend 재시작 없이 다음 acquire()부터 복구된다.
     //
-    // max_connections(1): /debug/slow로 풀 포화를 재현하기 위한 실험값이다.
-    // acquire_timeout(3s): 기본값 30초에서는 포화 시 요청이 거절되지 않고 쌓였다
+    // max_connections(P): 5주차부터 DB_MAX_CONNECTIONS(기본 4)로 정한다. 3~4주차는 포화 실험용으로 1이었다.
+    //   P를 쓰는 곳: Job task의 최종 저장(N개가 동시에 끝날 수 있다) + Manager의 접수·claim + API 조회(GET, /ready).
+    //   P <= N이면 Job들이 동시에 끝날 때 저장이 줄을 서고, 그동안 접수·조회도 막힌다 (4주차 남은 질문).
+    //   /debug/slow로 포화를 다시 보려면 DB_MAX_CONNECTIONS=1로 둔다.
+    // acquire_timeout(DB_ACQUIRE_TIMEOUT_MS, 기본 3초): 기본값 30초에서는 포화 시 요청이 거절되지 않고 쌓였다
     //   (/debug/slow 두 번째 요청: 30초 → 약 18.9초 대기 후 200, 3초 → 3.0초 후 503).
     //   이후 POST /jobs의 "포화 시 즉시 거절" 원칙에 맞춰 짧게 둔다.
     //   첫 연결 수립(handshake)은 20~30ms였으므로 정상 경로에는 충분하다.
@@ -30,11 +33,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let connect_options: MySqlConnectOptions = std::env::var("DATABASE_URL")?.parse()?;
     let connect_options = connect_options.timezone(Some(clock::KST_SESSION_TIME_ZONE.to_owned()));
 
+    let db_max_connections: u32 = env_or("DB_MAX_CONNECTIONS", 4)?;
+    let db_acquire_timeout = Duration::from_millis(env_or("DB_ACQUIRE_TIMEOUT_MS", 3000)?);
     let pool = MySqlPoolOptions::new()
-        .max_connections(1)
+        .max_connections(db_max_connections)
         // .connect(&std::env::var("DATABASE_URL")?)
         // .await?;
-        .acquire_timeout(Duration::from_secs(3))
+        .acquire_timeout(db_acquire_timeout)
         // .connect_lazy(&std::env::var("DATABASE_URL")?)?;
         .connect_lazy_with(connect_options);
 
@@ -44,6 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4주차: Job Manager. 서버가 살아 있는 동안 도는 Tokio task 하나다.
     let manager_config = manager::ManagerConfig {
         max_running: env_or("MAX_RUNNING_JOBS", 2)?,
+        max_queued: env_or("MAX_QUEUED_JOBS", 8)?,
+        admit_channel_capacity: env_or("ADMIT_CHANNEL_CAPACITY", 16)?,
         poll_interval: Duration::from_secs(1),
         // Docker는 컨테이너마다 hostname을 붙인다. 9주차 복구에서 "누가 실행하던 Job인가"를 구분한다.
         owner_id: std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_owned()),
@@ -57,6 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .filter(|p| !p.is_empty()),
     };
+    println!(
+        "limits: N(max_running)={} Q(max_queued)={} C(admit_channel)={} P(db_pool)={} acquire_timeout={:?}",
+        manager_config.max_running,
+        manager_config.max_queued,
+        manager_config.admit_channel_capacity,
+        db_max_connections,
+        db_acquire_timeout
+    );
+    
     let (job_manager, manager_handle) = manager::new(manager_config, pool.clone());
     // JoinHandle을 버리면 task는 detach되어 계속 돈다. Manager는 서버와 수명이 같으므로 괜찮다 (10주차에 종료 연결).
     tokio::spawn(job_manager.run());

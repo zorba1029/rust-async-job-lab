@@ -60,6 +60,11 @@ services:
       JOB_CHUNK_BYTES: ${JOB_CHUNK_BYTES:-65536}       # 파일을 읽는 단위
       JOB_CHUNK_DELAY_MS: ${JOB_CHUNK_DELAY_MS:-0}     # 실험용: 청크마다 쉬는 시간 (0이면 지연 없음)
       JOB_DEBUG_PANIC_PATTERN: ${JOB_DEBUG_PANIC_PATTERN:-}  # 실험용: contains가 이 값이면 Job task가 panic
+      # 5주차 한도. N(위의 MAX_RUNNING_JOBS)·Q·C·P는 서로 다른 한도다.
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-8}           # 대기(queued) Job 수 Q. 넘으면 POST /jobs가 503 queue_full
+      ADMIT_CHANNEL_CAPACITY: ${ADMIT_CHANNEL_CAPACITY:-16}  # Manager에게 접수를 기다리는 요청 수 C. 넘으면 503 admission_busy
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-4}     # DB pool 크기 P. N + Manager + API 조회가 함께 쓴다
+      DB_ACQUIRE_TIMEOUT_MS: ${DB_ACQUIRE_TIMEOUT_MS:-3000}  # pool이 비지 않으면 이만큼 기다린 뒤 실패(503)
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

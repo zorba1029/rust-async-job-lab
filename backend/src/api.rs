@@ -11,15 +11,14 @@ use sqlx::MySqlPool;
 use std::time::Duration;
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use crate::clock::with_kst_offset;
+use crate::{clock::with_kst_offset, manager::AdmitRequest};
 use crate::error::ApiError;
 use crate::manager::ManagerHandle;
 use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
 use crate::probe::Probe;
-use crate::repository::{self, JobRow, NewJob};
+use crate::repository::{self, JobRow};
 use crate::{
     analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats},
-    clock,
     model::DEFAULT_JOB_TIMEOUT_MS,
 };
 
@@ -377,7 +376,7 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
 /// POST /jobs {"file": "sample.log", "contains": "ERROR"}
 /// 202는 Queued 레코드가 commit된 뒤에만 반환한다 (계획서 §3, §6).
 async fn create_job(
-    State(pool): State<MySqlPool>,
+    // State(pool): State<MySqlPool>,
     State(manager): State<ManagerHandle>,
     // Json<T>를 바로 받으면 본문이 잘못됐을 때 axum이 text/plain으로 거절한다.
     // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
@@ -400,19 +399,22 @@ async fn create_job(
     req.validate()?;
     // req.validate_v3()?;
 
-    let new_job = NewJob {
-        input_key: &req.file,
-        contains: &req.contains,
+    // 3~4주차: handler가 직접 insert_queued → commit → manager.notify_queued(id) (try_send 힌트)
+    //   관찰: 통지 없음 909ms → 통지 9ms (접수 → 시작).
+    // 5주차: 접수를 Manager에게 맡긴다. Q(대기 수)를 Manager 한 곳에서만 세서 동시 요청이 Q를 넘기지 못하게 한다.
+    // TODO(5주차-4): 구현하세요.
+    // - manager::AdmitRequest를 만든다. req.file, req.contains를 move한다(clone 불필요: req는 여기서 더 쓰지 않는다).
+    //   timeout_ms는 DEFAULT_JOB_TIMEOUT_MS.
+    // - let ret_job = manager.admit(admit_req).await?;  (AdmitError → ApiError는 error.rs의 From이 한다)
+    // - 이제 이 handler는 DB를 직접 쓰지 않는다. State(pool)과 NewJob import를 정리한다.
+    // - 질문: 202는 여전히 "commit된 뒤에만"인가? 그 보장은 이제 누가 하나?
+    // let ret_job: JobId = todo!("5주차-4: manager.admit(AdmitRequest {{ … }}).await?");
+    let admit_req = AdmitRequest {
+        input_key: req.file,
+        contains: req.contains,
         timeout_ms: DEFAULT_JOB_TIMEOUT_MS,
-        now: clock::now_kst(),
     };
-
-    let ret_job = repository::insert_queued(&pool, &new_job).await?;
-
-    // commit 뒤에 Manager에게 알린다. 기다리지 않는 try_send라 실패해도 202는 그대로다 (DB가 기준, 1초 tick).
-    // insert_queued 앞에 두면 Manager가 DB를 볼 때 아직 commit 전이라 헛걸음이 될 수 있다.
-    // 관찰: 통지 없음 909ms → 통지 9ms (접수 → 시작).
-    manager.notify_queued(ret_job);
+    let ret_job: JobId = manager.admit(admit_req).await?;
 
     Ok((
         StatusCode::ACCEPTED,

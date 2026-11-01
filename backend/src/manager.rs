@@ -1,10 +1,13 @@
 // Job Manager: 접수된 Job을 골라 실행하고, 실행 중인 task를 추적한다 (계획서 §7, §9, 4주차).
 //
-//   POST /jobs ─ commit ─► 202          (요청은 여기서 끝난다)
-//        └─ try_send(JobQueued) ─► Manager::run 루프
-//                                    ├─ 자리가 있으면 claim_next_queued (queued → running)
-//                                    ├─ JoinSet에 Job task spawn
-//                                    └─ task 완료/panic 수집
+//   POST /jobs ─ admit ─► Manager::run 루프 (5주차부터 접수도 Manager가 한다)
+//     try_reserve           ├─ Admit: queued 수 < Q면 insert + commit, 아니면 QueueFull → oneshot으로 회신
+//     (C 초과 → 503)         ├─ 자리가 있으면 claim_next_queued (queued → running)
+//     reply.await ◄──────── ├─ JoinSet에 Job task spawn
+//     202 / 503             └─ task 완료/panic 수집
+//
+// 한도 (5주차): N = 동시 실행(max_running), Q = 대기(max_queued), C = 접수 대기(명령 채널 용량),
+//   P = DB pool(main.rs). 넷은 서로 다른 한도이고, 어느 것도 runtime worker 수(W)로 정해지지 않는다.
 //
 // - Manager는 서버 시작 때 tokio::spawn으로 하나만 띄우는 Tokio task다. 별도 thread가 아니다.
 // - 상태의 기준은 DB다. 채널 통지는 "빨리 확인해 봐"라는 힌트일 뿐이라, 통지가 누락돼도
@@ -12,25 +15,25 @@
 // - Manager는 분석이 끝나기를 기다리느라 루프를 멈추지 않는다. 분석은 Job task가 한다.
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
-
 use sqlx::MySqlPool;
 use tokio::{
-    sync::mpsc,
-    task::{self, JoinSet},
+    sync::{mpsc::self, oneshot}, task::{self, JoinSet},
 };
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::analyzer::{self, AnalyzeOptions};
 use crate::clock;
 use crate::model::JobId;
 use crate::repository::{self, ClaimedJob};
 
-/// 명령 채널 용량. 가득 차도 괜찮다: 통지는 힌트이고 DB가 기준이다.
-const COMMAND_CHANNEL_CAPACITY: usize = 64;
-
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
     /// 동시에 실행하는 Job 수 N. runtime worker thread 수(W)와 별개다.
     pub max_running: usize,
+    /// 대기(queued) Job 수 한도 Q. 접수할 때 DB의 queued 수가 이만큼이면 거절한다.
+    pub max_queued: u64,
+    /// 명령 채널 용량 C. Manager가 아직 꺼내지 않은 접수 요청이 이만큼이면 handler가 즉시 거절한다.
+    pub admit_channel_capacity: usize,
     /// 통지가 없어도 DB를 다시 확인하는 간격
     pub poll_interval: Duration,
     /// 이 backend 인스턴스의 이름. jobs.owner_id에 기록한다 (9주차 복구에서 쓴다).
@@ -41,10 +44,35 @@ pub struct ManagerConfig {
     pub debug_panic_pattern: Option<String>,
 }
 
+/// 접수할 Job의 입력. handler가 만들어 Manager task에게 넘긴다.
+/// 다른 task로 넘어가므로 요청 본문을 빌리지(&str) 않고 소유한다(String).
+#[derive(Debug)]
+pub struct AdmitRequest {
+    pub input_key: String,
+    pub contains: String,
+    pub timeout_ms: u32,
+}
+
+/// 접수 실패. error.rs의 From<AdmitError> for ApiError가 503 응답으로 바꾼다.
+#[derive(Debug)]
+pub enum AdmitError {
+    /// 명령 채널이 가득 참 (C개가 이미 Manager를 기다리는 중). 저장하지 않았다.
+    Busy,
+    /// queued Job이 이미 Q개. 저장하지 않았다.
+    QueueFull,
+    /// Manager가 없다: 채널이 닫혔거나, 회신(oneshot)을 보내지 않고 사라졌다.
+    ManagerGone,
+    /// count 또는 insert/commit 실패. commit 응답만 유실됐을 수도 있다 (8주차).
+    Database(sqlx::Error),
+}
+
 #[derive(Debug)]
 pub enum ManagerCommand {
-    /// Queued 레코드가 commit됐다. (6주차에 취소 명령이 추가된다)
-    JobQueued(JobId),
+    /// Job 접수 요청. 결과(저장한 JobId 또는 거절 이유)를 reply로 돌려보낸다. (6주차에 취소 명령이 추가된다)
+    Admit {
+        req: AdmitRequest,
+        reply: oneshot::Sender<Result<JobId, AdmitError>>,
+    },
 }
 
 /// handler가 Manager에게 명령을 보내는 손잡이. clone해서 여러 handler가 나눠 쓴다.
@@ -54,12 +82,37 @@ pub struct ManagerHandle {
 }
 
 impl ManagerHandle {
-    /// 기다리지 않고 통지만 시도한다. 실패해도(채널이 가득 참, Manager 종료) 접수는 이미 commit됐으므로
-    /// 202는 그대로 유효하다. Manager가 다음 poll에서 DB로 찾는다.
-    pub fn notify_queued(&self, id: JobId) {
-        if let Err(e) = self.tx.try_send(ManagerCommand::JobQueued(id)) {
-            println!("manager: notify skipped for {}: {e}", id.to_external());
-        }
+    /// Manager에게 접수를 맡기고 결과를 기다린다.
+    // TODO(5주차-1): 구현하세요.
+    // 1. self.tx.try_reserve()로 채널 자리를 먼저 확보한다. 기다리지 않는다(계획서: 초기에는 즉시 거절).
+    //    - Err(TrySendError::Full(_))   → AdmitError::Busy
+    //    - Err(TrySendError::Closed(_)) → AdmitError::ManagerGone
+    //    질문: try_send(cmd) 대신 try_reserve()를 먼저 하는 이유는? (자리가 확보되기 전에는 무엇을 만들지 않아도 되나)
+    // 2. oneshot::channel()로 회신 통로를 만들고, permit.send(ManagerCommand::Admit { req, reply })
+    //    질문: permit.send는 왜 async도 아니고 Result도 아닌가?
+    // 3. 회신을 .await한다. 받는 쪽이 Err(RecvError)면 Manager가 reply를 drop한 것 → AdmitError::ManagerGone
+    //    질문: 이 .await는 얼마나 오래 걸릴 수 있나? 무엇이 그 상한을 정하나? (C, Manager가 하는 DB 작업, acquire_timeout)
+    pub async fn admit(&self, req: AdmitRequest) -> Result<JobId, AdmitError> {
+        // -- todo!("5주차-1: try_reserve → oneshot → permit.send → reply.await")
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(TrySendError::Full(_)) => return Err(AdmitError::Busy),
+            Err(TrySendError::Closed(_)) => return Err(AdmitError::ManagerGone),
+        };
+
+        //-- reply_tx: 수신쪽에서 reply 할떄 사용할 tx를 전달해준다. 
+        let (reply_tx, reply_rx) = oneshot::channel();
+        permit.send(ManagerCommand::Admit { req, reply: reply_tx });
+
+        // -- RETURN TYPE of 'reply_rx.await': 
+        // -- Result<Result<JobId, AdmitError>, tokio::sync::oneshot::error::RecvError>
+        // -- reply_rx로 수신을 기다린다. 에러를 수신하면 (AdmitError 또는 RecvError), AdmitError::ManagerGone으로
+        //    취급한다.
+        let job_id = reply_rx.await.map_err(|_| AdmitError::ManagerGone)??;
+        Ok(job_id)
+        // -- OR use the following:
+        // let job_id = reply_rx.await.unwrap_or(Err(AdmitError::ManagerGone));
+        // job_id
     }
 }
 
@@ -76,7 +129,7 @@ pub struct Manager {
     config: ManagerConfig,
     pool: MySqlPool,
     rx: mpsc::Receiver<ManagerCommand>,
-    /// 실행 중인 Job task들. 완료와 panic을 여기서 수집한다.
+    /// 실행 중인 Job task들. 완료와 panic을 여기서 수집한다.[]
     running: JoinSet<()>,
     /// task id → (Job id, Running일 때의 version). panic한 task가 어떤 Job이었는지 알아내는 데 쓴다.
     tasks: HashMap<task::Id, (JobId, u32)>,
@@ -84,7 +137,7 @@ pub struct Manager {
 
 /// Manager와 handler용 손잡이를 함께 만든다. Manager는 main에서 tokio::spawn(manager.run())한다.
 pub fn new(config: ManagerConfig, pool: MySqlPool) -> (Manager, ManagerHandle) {
-    let (tx, rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel(config.admit_channel_capacity);
     let manager = Manager {
         config,
         pool,
@@ -110,8 +163,8 @@ impl Manager {
     // - rx.recv()가 None: 모든 ManagerHandle(=AppState)이 사라졌다. 서버가 끝날 때이므로 루프를 끝낸다.
     pub async fn run(mut self) {
         println!(
-            "manager: started owner={} max_running={} poll_interval={:?}",
-            self.config.owner_id, self.config.max_running, self.config.poll_interval
+            "manager: started owner={} max_running={} max_queued={} poll_interval={:?}",
+            self.config.owner_id, self.config.max_running, self.config.max_queued, self.config.poll_interval
         );
         let mut tick = tokio::time::interval(self.config.poll_interval);
         // 루프가 늦어져 tick을 놓쳐도 몰아서 실행하지 않는다.
@@ -123,8 +176,18 @@ impl Manager {
             tokio::select! {
                 cmd = self.rx.recv() => {
                     match cmd {
-                        Some(ManagerCommand::JobQueued(id)) => {
-                            println!("manager: received queued notification for {}", id.to_external());
+                        Some(ManagerCommand::Admit { req, reply }) => {
+                            // TODO(5주차-3): 구현하세요.
+                            // - self.admit(req).await로 접수하고, 결과를 reply.send(...)로 돌려준다.
+                            // - reply.send가 Err: handler가 이미 사라졌다(클라이언트가 끊음, 요청 취소).
+                            //   질문: 이때 Job은 commit됐을 수 있다. 무엇을 해야 하나? 버리면(let _ =) 안 되는 이유는?
+                            //   (4주차의 "실패를 기본값·무시로 덮지 않는다")
+                            // - 접수 직후 다음 반복의 start_ready_jobs가 바로 claim한다. 4주차의 JobQueued 통지가 하던 일이다.
+                            // TODO!("5주차-3: self.admit(req).await → reply.send")
+                            let result: Result<JobId, AdmitError> = self.admit(req).await;
+                            if let Err(unsent) = reply.send(result) {
+                                eprintln!("manager::run() requester gone before reply: {unsent:?}");
+                            }
                         },
                         None => {
                             break;
@@ -137,6 +200,42 @@ impl Manager {
                 },
             }
         }
+    }
+
+    /// Job 하나를 접수한다: 대기 수가 Q 미만이면 Queued로 insert + commit한다.
+    // TODO(5주차-2): 구현하세요.
+    // 1. repository::count_queued(&self.pool).await로 지금 queued 수를 센다 (5주차-0).
+    // 2. count >= self.config.max_queued 이면 AdmitError::QueueFull (저장하지 않는다)
+    // 3. repository::NewJob을 만들어 repository::insert_queued로 저장한다. now = clock::now_kst()
+    //    (NewJob은 &str을 빌린다. req가 이 함수 안에 살아 있으니 &req.input_key로 빌리면 된다)
+    // 4. sqlx 오류는 AdmitError::Database로. 접수 결과를 로그로 남긴다 (id, 접수 후 queued 수).
+    // 질문:
+    // - count와 insert 사이에 다른 요청이 끼어들어 Q를 넘길 수 있나? handler에서 세던 B안과 무엇이 다른가?
+    //   (힌트: 이 함수를 동시에 실행하는 task는 몇 개인가)
+    // - Manager가 이 함수를 .await하는 동안 다른 분기(tick, Job 완료, 다음 접수)는 어떻게 되나? 그래도 괜찮은 이유는?
+    async fn admit(&mut self, req: AdmitRequest) -> Result<JobId, AdmitError> {
+        // todo!("5주차-2: count_queued → Q 확인 → insert_queued")
+        let count = repository::count_queued(&self.pool)
+            .await
+            .map_err(|e| AdmitError::Database(e))?;
+
+        if count >= self.config.max_queued {
+            return Err(AdmitError::QueueFull);
+        }
+        
+        let new_job = repository::NewJob {
+            input_key: &req.input_key,
+            contains: &req.contains,
+            timeout_ms: req.timeout_ms,
+            now: clock::now_kst(),
+        };
+        let job_id = repository::insert_queued(&self.pool, &new_job)
+            .await
+            .map_err(|e| AdmitError::Database(e))?;
+    
+        println!("admitted job {job_id:?} (queued {}/{})", count + 1, self.config.max_queued);
+
+        Ok(job_id)
     }
 
     /// 실행 자리(max_running)가 남는 동안 Queued를 하나씩 Running으로 바꾸고 Job task를 띄운다.
@@ -232,8 +331,7 @@ async fn run_job(job: ClaimedJob, ctx: JobContext) {
         panic!("debug panic for {}", job.id.to_external());
     }
 
-    let outcome = 
-    match analyzer::resolve_input_path(&ctx.input_dir, &job.input_key) {
+    let outcome = match analyzer::resolve_input_path(&ctx.input_dir, &job.input_key) {
         Ok(path) => analyzer::analyze_file(&path, &job.contains, ctx.analyze_options).await,
         Err(e) => Err(e),
     };

@@ -10,5 +10,6 @@ backend/.omc/
 docs/
 work-data/
 mysql-data/
+.openidea/
 ~$*
 

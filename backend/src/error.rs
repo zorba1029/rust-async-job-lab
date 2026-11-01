@@ -26,6 +26,12 @@ pub enum ApiError {
     Database(sqlx::Error),
     /// DB에 저장된 값이 예상과 다름 (예: 모르는 status). 우리 코드나 데이터의 버그.
     CorruptRow,
+    /// 5주차: 대기(queued) Job이 이미 Q개다. 저장하지 않았다.
+    QueueFull,
+    /// 5주차: Manager에게 접수를 맡기려는 요청이 이미 C개 줄 서 있다 (명령 채널이 가득 참). 저장하지 않았다.
+    AdmissionBusy,
+    /// 5주차: Manager가 없다 (명령 채널이 닫혔거나 응답 없이 사라짐). 저장 여부를 알 수 없을 수 있다.
+    ManagerUnavailable,
 }
 
 impl ApiError {
@@ -40,6 +46,9 @@ impl ApiError {
             ApiError::JobNotFound => "job_not_found",
             ApiError::Database(_) => "database_unavailable",
             ApiError::CorruptRow => "internal_error",
+            ApiError::QueueFull => "queue_full",
+            ApiError::AdmissionBusy => "admission_busy",
+            ApiError::ManagerUnavailable => "manager_unavailable",
         }
     }
 
@@ -55,6 +64,10 @@ impl ApiError {
             // 계획서 §6: DB 준비 실패나 포화는 503
             ApiError::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::CorruptRow => StatusCode::INTERNAL_SERVER_ERROR,
+            // 계획서 §6: 대기열이 가득 찼으면 유효한 요청이라도 503으로 거절한다
+            ApiError::QueueFull | ApiError::AdmissionBusy | ApiError::ManagerUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 }
@@ -63,6 +76,19 @@ impl ApiError {
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         ApiError::Database(e)
+    }
+}
+
+/// create_job에서 manager.admit(...).await?로 쓰기 위한 변환.
+impl From<crate::manager::AdmitError> for ApiError {
+    fn from(e: crate::manager::AdmitError) -> Self {
+        use crate::manager::AdmitError;
+        match e {
+            AdmitError::Busy => ApiError::AdmissionBusy,
+            AdmitError::QueueFull => ApiError::QueueFull,
+            AdmitError::ManagerGone => ApiError::ManagerUnavailable,
+            AdmitError::Database(e) => ApiError::Database(e),
+        }
     }
 }
 

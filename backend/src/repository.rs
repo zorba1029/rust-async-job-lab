@@ -79,6 +79,23 @@ pub async fn insert_queued(pool: &MySqlPool, job: &NewJob<'_>) -> Result<JobId, 
 }
 
 /// id로 한 행을 읽는다. 없으면 Ok(None).
+/// 지금 queued 상태인 Job 수. Manager가 접수할 때 Q와 비교한다 (5주차).
+// TODO(5주차-0): 구현하세요.
+// - SELECT COUNT(*) FROM jobs WHERE status = ?  (bind: JobStatus::Queued.as_str())
+// - query_scalar로 값 하나만 받는다. MySQL의 COUNT(*)는 BIGINT라 Rust 쪽 타입은 i64다 (u64로 바로 받으면 디코딩 오류).
+//   음수일 수 없으니 u64로 바꿔 돌려준다.
+// - 질문: 이 쿼리는 테이블 전체를 읽나? 0001 migration의 idx_jobs_status_created가 하는 일은?
+pub async fn count_queued(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
+    // let _ = pool;
+    // todo!("5주차-0: SELECT COUNT(*) … WHERE status = 'queued'")
+    let result: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = ? ")
+        .bind(JobStatus::Queued.as_str())
+        .fetch_one(pool)
+        .await?;
+    
+    Ok(result as u64)
+}
+
 pub async fn get_job(pool: &MySqlPool, id: JobId) -> Result<Option<JobRow>, sqlx::Error> {
     // - FromRow는 컬럼 "이름"으로 필드와 짝짓는다. JobRow의 필드가 SELECT에 하나라도 없으면 실행 시 ColumnNotFound.
     // - SELECT *보다 컬럼을 명시한다. 나중에 컬럼이 추가돼도 JobRow와 어긋나지 않는다.
