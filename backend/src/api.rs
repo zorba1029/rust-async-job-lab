@@ -11,12 +11,12 @@ use sqlx::MySqlPool;
 use std::time::Duration;
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use crate::{clock::with_kst_offset, manager::AdmitRequest};
+use crate::{clock::{self, with_kst_offset}, manager::AdmitRequest, repository::request_cancel};
 use crate::error::ApiError;
 use crate::manager::ManagerHandle;
-use crate::model::{CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
+use crate::model::{CancelAccepted, CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
 use crate::probe::Probe;
-use crate::repository::{self, JobRow};
+use crate::repository::{self, CancelOutcome, JobRow};
 use crate::{
     analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats},
     model::DEFAULT_JOB_TIMEOUT_MS,
@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/debug/block_offload", get(debug_block_offload))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(read_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
         .with_state(state)
 }
 
@@ -236,7 +237,7 @@ async fn debug_analyze(
     //     Ok(stats) => stats,
     //     Err(e) => return Err(error_response(&e)),
     // };
-    let anal_result = analyzer::analyze_file(&input_path, &query.contains, options)
+    let anal_result = analyzer::analyze_file(&input_path, &query.contains, options, None)
         .await
         .map_err(|e| error_response(&e))?;
 
@@ -452,6 +453,63 @@ async fn read_job(
     let job_view = job_view(fetched_job, result)?;
 
     Ok(Json(job_view))
+}
+
+/// POST /jobs/{id}/cancel — 취소를 요청한다 (6주차).
+/// queued면 바로 cancelled로 확정해 시작되지 않게 하고, 실행 중이면 의도(cancel_requested)만 기록한다.
+// - Manager를 거치지 않고 DB에 바로 쓴다. 실행 시작(claim)과의 경합은 둘 다 조건부 UPDATE라서 DB가 판정한다.
+//   실행 중인 Job을 실제로 멈추는 일(CancellationToken 통지)은 7주차에 Manager 명령으로 추가한다.
+// TODO(6주차-4): 구현하세요.
+// 1. id 형식 확인 (read_job과 같다): 틀리면 ApiError::InvalidJobId (400)
+// 2. repository::request_cancel(&pool, job_id, clock::now_kst()).await?
+// 3. CancelOutcome → 응답
+//    - Cancelled, AlreadyCancelled → 202 { job_id, status: cancelled, cancel_requested: true }
+//    - Requested                   → 202 { job_id, status: running,   cancel_requested: true }
+//    - AlreadyFinished(_)          → ApiError::JobAlreadyFinished (409)
+//    - NotFound                    → ApiError::JobNotFound (404)
+// 질문:
+// - 실행 중인 Job에 202를 주지만 Job은 계속 돈다. 202가 약속하는 것은 무엇이고, 약속하지 않는 것은 무엇인가?
+//   (5주차 POST /jobs의 202와 비교)
+// - 이미 cancelled인 Job에 다시 요청하면 202인 이유는? (멱등: 응답을 잃은 클라이언트의 재시도)
+async fn cancel_job(
+    State(pool): State<MySqlPool>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<CancelAccepted>), ApiError> {
+    // let _ = (&pool, &id);
+    // todo!("6주차-4: request_cancel → CancelOutcome별 202/404/409")
+    // let job_id = match JobId::parse_external(&id) {
+    //     Some(job_id) => job_id,
+    //     None => return Err(ApiError::InvalidJobId),
+    // };
+    let Some(job_id) = JobId::parse_external(&id) else {
+        return Err(ApiError::InvalidJobId);
+    };
+
+    match request_cancel(&pool, job_id, clock::now_kst()).await {
+        Ok(CancelOutcome::Cancelled) | Ok(CancelOutcome::AlreadyCancelled) => {
+            return Ok((StatusCode::ACCEPTED, Json(CancelAccepted { 
+                job_id: id, status: JobStatus::Cancelled, cancel_requested: true 
+            })))
+        },
+        Ok(CancelOutcome::Requested) => {
+            return Ok((StatusCode::ACCEPTED, Json(CancelAccepted { 
+                job_id: id, status: JobStatus::Running, cancel_requested: true 
+            })))
+        },
+        Ok(CancelOutcome::AlreadyFinished(_)) => {
+            return Err(ApiError::JobAlreadyFinished)
+        },
+        Ok(CancelOutcome::NotFound) => {
+            return Err(ApiError::JobNotFound)
+        },
+        Ok(CancelOutcome::Unexpected(status)) => {
+            eprintln!("cancel_job: unexpected status {status} for {id}");
+            return Err(ApiError::CorruptRow);
+        },
+        Err(e) => {
+            return Err(ApiError::from(e))
+        }
+    }
 }
 
 /// DB 행 → 응답 본문. status 문자열이 모르는 값이면 CorruptRow(500).

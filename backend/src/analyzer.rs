@@ -19,6 +19,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
 /// jobs 테이블의 진행 checkpoint 컬럼과 같은 구성이다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -65,6 +66,7 @@ impl fmt::Display for AnalyzeError {
     }
 }
 
+//-- "AnalyzeError는 Rust 표준 에러 타입이다"라고 선언.
 impl std::error::Error for AnalyzeError {}
 
 pub struct LineAnalyzer {
@@ -89,8 +91,7 @@ impl LineAnalyzer {
     }
 
     /// 지금까지의 진행량. 아직 '\n'을 만나지 못한 마지막 행은 lines_scanned에 들어가지 않는다.
-    /// (6주차 진행 checkpoint에서 쓴다. 그때까지는 테스트에서만 쓰여 경고를 끈다)
-    #[allow(dead_code)]
+    /// (6주차: analyze_file이 청크마다 이 값을 progress 채널에 알린다)
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -298,10 +299,15 @@ pub fn resolve_input_path(input_dir: &Path, input_key: &str) -> Result<PathBuf, 
 //   tokio::time::sleep은 Pending을 반환해 worker를 놓아 주므로 분석 중에도 /health는 2~3ms였다.
 //   0일 때 sleep을 건너뛰는 이유: 타이머 해상도가 1ms라 sleep(0)도 청크마다 최대 약 1ms가 든다
 //   (테스트 전체 0.30s → 0.04s).
+// - progress(6주차): Some이면 청크를 feed할 때마다 지금까지의 stats()를 알린다. DB에 쓰는 일은
+//   이 함수가 하지 않는다 (분석 로직이 DB를 모르게). 받는 쪽(run_job)이 일정 간격으로 마지막 값만 저장한다.
+//   watch 채널은 값 하나만 보관하고 덮어쓰므로, 받는 쪽이 느려도 알림이 쌓이지 않는다.
+//   /debug/analyze와 테스트는 None을 넘긴다.
 pub async fn analyze_file(
     path: &Path,
     pattern: &str,
     options: AnalyzeOptions,
+    progress: Option<&watch::Sender<Stats>>,
 ) -> Result<Stats, AnalyzeFileError> {
     let mut analyzer = LineAnalyzer::new(pattern, options.max_line_bytes)?;
     //-- let mut input_file = tokio::fs::File::open(path).await?;
@@ -318,11 +324,11 @@ pub async fn analyze_file(
     loop {
         //-- simulate delay
         //-- let n = input_file.read(&mut buffer).await?;
-        let reader_fut = input_file.read(&mut buffer);
         //-- let n = match Probe::new("file.read", reader_fut).await {
         //     Ok(n) => n,
         //     Err(e) => return Err(AnalyzeFileError::Io(e)),
         // };
+        let reader_fut = input_file.read(&mut buffer);
         let n = Probe::new("file.read", reader_fut).await?;
 
         if n == 0 {
@@ -330,6 +336,17 @@ pub async fn analyze_file(
         }
 
         analyzer.feed(&buffer[..n])?;
+
+        // TODO(6주차-1): progress가 Some이면 analyzer.stats()를 알린다.
+        // - watch::Sender의 send와 send_replace 중 무엇을 쓰나? 받는 쪽(Receiver)이 하나도 없을 때
+        //   send는 어떻게 되고, 그게 여기서 왜 문제가 되나? (문서: tokio::sync::watch::Sender::send)
+        // - feed 뒤, chunk_delay 앞에 두는 이유는? (위 주석의 "쉬는 동안 stats()가 실제 처리량과 같다")
+        // let _ = progress;
+        //-- 여기서 원하는 것은 "누가 보든 말든 최신 값을 보관해 둔다"입니다. 
+        //   그러니 받는 쪽 유무와 관계없이 항상 저장하는 메서드를 써야 합니다.
+        if let Some(progress) = progress {
+            progress.send_replace(analyzer.stats());
+        }
 
         if !options.chunk_delay.is_zero() {
             tokio::time::sleep(options.chunk_delay).await;
@@ -600,7 +617,7 @@ mod tests {
         let path = temp_file("mixed.log", contents);
         // 청크 크기가 바뀌어도 결과는 같아야 한다 (1바이트, 문자 중간에서 잘리는 크기, 기본값)
         for chunk_bytes in [1, 2, 5, DEFAULT_CHUNK_BYTES] {
-            let result = analyze_file(&path, "ERROR", options(chunk_bytes)).await;
+            let result = analyze_file(&path, "ERROR", options(chunk_bytes), None).await;
             assert_eq!(
                 result.unwrap(),
                 stats(contents.len(), 4, 2),
@@ -613,7 +630,7 @@ mod tests {
     async fn empty_file_has_no_lines() {
         let path = temp_file("empty.log", b"");
         assert_eq!(
-            analyze_file(&path, "E", options(4)).await.unwrap(),
+            analyze_file(&path, "E", options(4), None).await.unwrap(),
             stats(0, 0, 0)
         );
     }
@@ -621,14 +638,14 @@ mod tests {
     #[tokio::test]
     async fn missing_file_is_input_missing() {
         let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
-        let err = analyze_file(&path, "E", options(4)).await.unwrap_err();
+        let err = analyze_file(&path, "E", options(4), None).await.unwrap_err();
         assert_eq!(err.code(), "input_missing");
     }
 
     #[tokio::test]
     async fn invalid_utf8_file_fails_with_line_number() {
         let path = temp_file("invalid.log", b"ok\n\xff\nok\n");
-        let err = analyze_file(&path, "E", options(2)).await.unwrap_err();
+        let err = analyze_file(&path, "E", options(2), None).await.unwrap_err();
         assert!(
             matches!(
                 err,
@@ -642,7 +659,7 @@ mod tests {
     #[tokio::test]
     async fn empty_pattern_fails_before_opening_file() {
         let path = std::env::temp_dir().join("async-job-lab-test-does-not-exist.log");
-        let err = analyze_file(&path, "", options(4)).await.unwrap_err();
+        let err = analyze_file(&path, "", options(4), None).await.unwrap_err();
         assert_eq!(err.code(), "empty_pattern");
     }
 
@@ -655,7 +672,7 @@ mod tests {
             ..options(4)
         };
         let started = std::time::Instant::now();
-        let result = analyze_file(&path, "ERROR", delayed).await.unwrap();
+        let result = analyze_file(&path, "ERROR", delayed, None).await.unwrap();
         assert_eq!(result, stats(contents.len(), 3, 2));
         // 19바이트를 4바이트씩 읽으면 청크 5개 → 최소 5 × 5ms
         assert!(
@@ -663,5 +680,30 @@ mod tests {
             "elapsed {:?}: chunk_delay was not applied",
             started.elapsed()
         );
+    }
+
+    // 6주차: TODO(6주차-1)을 구현하기 전에는 실패한다.
+    #[tokio::test]
+    async fn reports_progress_after_each_chunk() {
+        let contents = b"ERROR a\nok\nERROR b\n"; // 19바이트, '\n'으로 끝남
+        let path = temp_file("progress.log", contents);
+        let (tx, mut rx) = watch::channel(Stats::default());
+        let result = analyze_file(&path, "ERROR", options(4), Some(&tx))
+            .await
+            .unwrap();
+        // 알림이 있었고, 마지막 알림은 최종 결과와 같다 ('\n'으로 끝나 finish가 더할 행이 없다)
+        assert!(rx.has_changed().unwrap(), "progress was never sent");
+        assert_eq!(*rx.borrow_and_update(), result);
+    }
+
+    #[tokio::test]
+    async fn progress_without_receiver_does_not_fail() {
+        // 받는 쪽이 이미 사라져도 분석은 끝까지 간다
+        let path = temp_file("progress-no-rx.log", b"ERROR a\nok\n");
+        let (tx, rx) = watch::channel(Stats::default());
+        drop(rx);
+        let result = analyze_file(&path, "ERROR", options(2), Some(&tx)).await;
+        assert_eq!(result.unwrap(), stats(11, 2, 1));
+        assert_eq!(*tx.borrow(), stats(11, 2, 1), "last progress was not kept");
     }
 }

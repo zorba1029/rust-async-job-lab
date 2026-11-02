@@ -289,3 +289,139 @@ pub async fn get_result(pool: &MySqlPool, job_id: JobId) -> Result<Option<Stats>
 
     Ok(stats)
 }
+
+/// 실행 중 진행량을 저장한다 (6주차 checkpoint). Ok(false)면 그사이 running이 아니게 된 것이다.
+// TODO(6주차-0): 구현하세요.
+// - UPDATE jobs SET bytes_read = ?, lines_scanned = ?, matching_lines = ?, updated_at = ?
+//   WHERE id = ? AND status = 'running' AND version = ?
+// - rows_affected() == 0 이면 Ok(false)
+// 질문:
+// - 이 UPDATE는 version을 올리지 않는다. 올리면 무엇이 깨지나? (finish_succeeded의 WHERE version = ?,
+//   run_job이 들고 있는 job.version)  "상태 전이"와 "진행량 기록"은 무엇이 다른가?
+// - status = 'running' 조건이 없으면? (Job이 이미 succeeded로 확정된 뒤 늦게 도착한 checkpoint)
+// - MySQL은 값이 하나도 바뀌지 않은 행을 rows_affected에 세지 않는다(기본 설정). 여기서는 왜 문제가 안 되나?
+//   (updated_at)
+pub async fn save_progress(
+    pool: &MySqlPool,
+    job_id: JobId,
+    version: u32,
+    stats: Stats,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    // todo!("6주차-0: running·version 조건으로 진행 컬럼과 updated_at UPDATE")
+    let update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET bytes_read = ?, lines_scanned = ?, matching_lines = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND version = ?"
+        )
+        .bind(stats.bytes_read)
+        .bind(stats.lines_scanned)
+        .bind(stats.matching_lines)
+        .bind(now)
+        .bind(job_id.0)
+        .bind(version)
+        .execute(pool)
+        .await?;
+
+    if update_ret.rows_affected() == 0 {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// 취소 요청의 결과. api.rs의 cancel_job이 HTTP 응답으로 바꾼다.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// queued였고 지금 cancelled로 확정했다. 이 Job은 시작되지 않는다. → 202
+    Cancelled,
+    /// 실행 중이라 취소 의도(cancel_requested)만 저장했다. 실제 중단은 7주차. → 202
+    Requested,
+    /// 이미 cancelled였다. 다시 요청해도 같은 결과다 (멱등). → 202
+    AlreadyCancelled,
+    /// 이미 다른 최종 상태(succeeded, failed, timed_out)다. → 409
+    AlreadyFinished(JobStatus),
+    /// 없는 id → 404
+    NotFound,
+    /// 1·2단계를 지나쳤는데 비최종 상태이거나, 모르는 status → 500
+    Unexpected(String),
+}
+
+/// 취소를 요청한다. 대기 중이면 바로 cancelled로 확정하고, 실행 중이면 의도만 기록한다.
+// TODO(6주차-3): 구현하세요. 조건부 UPDATE를 차례로 시도하고, 둘 다 0행이면 현재 상태를 읽어 이유를 정한다.
+// 1. queued → cancelled 확정:
+//    UPDATE jobs SET status = 'cancelled', cancel_requested = TRUE, version = version + 1,
+//                    finished_at = ?, updated_at = ?
+//    WHERE id = ? AND status = 'queued'
+//    1행이면 Cancelled
+// 2. running(또는 cancelling) → 의도만 기록:
+//    UPDATE jobs SET cancel_requested = TRUE, updated_at = ? WHERE id = ? AND status IN ('running', 'cancelling')
+//    1행이면 Requested
+// 3. 둘 다 0행: SELECT status → 없으면 NotFound, cancelled면 AlreadyCancelled, 그 밖의 최종 상태면 AlreadyFinished
+//    (JobStatus::parse가 None이면? 모르는 status — 무엇을 돌려줄지 정한다)
+// 질문:
+// - 1번과 Manager의 claim_next_queued가 같은 Job을 동시에 노리면? 둘 다 "status = 'queued'" 조건부 UPDATE다.
+//   누가 이기든 결과가 일관된 이유는? 취소가 지면 그 요청은 어디로 가나? (2번)
+// - 1번은 version을 올리고 2번은 올리지 않는다. 2번이 version을 올리면 실행 중인 Job의 finish_succeeded는?
+// - claim_next_queued의 WHERE에는 version 조건도 있다. 1번에는 없어도 되나?
+//   (다른 상태에서 queued로 되돌아오는 경로가 있는가? 있다면 무엇이 달라지나)
+// - 2번과 3번 사이에 Job이 끝나면? 3번에서 succeeded를 보고 409. 이 결과는 틀린 것인가?
+// - 2번 뒤 실행 중인 Job이 끝까지 돌아 succeeded가 되면 cancel_requested = TRUE인 succeeded가 남는다. 이상한가?
+pub async fn request_cancel(
+    pool: &MySqlPool,
+    job_id: JobId,
+    now: NaiveDateTime,
+) -> Result<CancelOutcome, sqlx::Error> {
+    // todo!("6주차-3: queued면 cancelled, running이면 cancel_requested, 아니면 현재 상태로 판정")
+    // [1]. queued → cancelled 확정
+    let update_queued = sqlx::query(
+        "UPDATE jobs
+                SET status = 'cancelled', cancel_requested = TRUE, version = version + 1,
+                    finished_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'queued'
+        ")
+        .bind(now)
+        .bind(now)
+        .bind(job_id.0)
+        .execute(pool)
+        .await?;
+
+    if update_queued.rows_affected() == 1 {
+        return Ok(CancelOutcome::Cancelled);
+    }
+
+    // [2]. running(또는 cancelling) → 의도만 기록
+    let update_running = sqlx::query(
+        "UPDATE jobs
+                SET cancel_requested = TRUE, updated_at = ?
+                WHERE id = ? AND status IN ('running', 'cancelling')
+        ")
+        .bind(now)
+        .bind(job_id.0)
+        .execute(pool)
+        .await?;
+
+    if update_running.rows_affected() == 1 {
+        return Ok(CancelOutcome::Requested);
+    }
+
+    // -- Job이 존재하지 않거나 이미 최종 상태인 경우
+    // [3]. 둘 다 0행: SELECT status → 없으면 NotFound, cancelled면 AlreadyCancelled, 
+    // 그 밖의 최종 상태면 AlreadyFinished
+    let job_status= sqlx::query_scalar::<_, String>(
+        "SELECT status FROM jobs WHERE id = ?"
+        )
+        .bind(job_id.0)
+        .fetch_optional(pool)
+        .await?;
+
+    let Some(status) = job_status else { 
+        return Ok(CancelOutcome::NotFound);
+    };
+    match JobStatus::parse(&status) {
+        Some(JobStatus::Cancelled) => Ok(CancelOutcome::AlreadyCancelled),
+        Some(s @ (JobStatus::Succeeded | JobStatus::Failed | JobStatus::TimedOut)) => {
+                Ok(CancelOutcome::AlreadyFinished(s))
+        },
+        Some(_) | None => Ok(CancelOutcome::Unexpected(status)),
+    }
+}

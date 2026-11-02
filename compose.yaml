@@ -65,6 +65,8 @@ services:
       ADMIT_CHANNEL_CAPACITY: ${ADMIT_CHANNEL_CAPACITY:-16}  # Manager에게 접수를 기다리는 요청 수 C. 넘으면 503 admission_busy
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-4}     # DB pool 크기 P. N + Manager + API 조회가 함께 쓴다
       DB_ACQUIRE_TIMEOUT_MS: ${DB_ACQUIRE_TIMEOUT_MS:-3000}  # pool이 비지 않으면 이만큼 기다린 뒤 실패(503)
+      # 6주차: 실행 중 진행량을 DB에 저장하는 간격
+      JOB_CHECKPOINT_INTERVAL_MS: ${JOB_CHECKPOINT_INTERVAL_MS:-1000}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

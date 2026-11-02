@@ -14,14 +14,14 @@
 //   poll_interval마다 DB를 다시 보므로 Queued는 결국 시작된다 (계획서 §3).
 // - Manager는 분석이 끝나기를 기다리느라 루프를 멈추지 않는다. 분석은 Job task가 한다.
 
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use sqlx::MySqlPool;
 use tokio::{
-    sync::{mpsc::self, oneshot}, task::{self, JoinSet},
+    sync::{mpsc::self, oneshot, watch}, task::{self, JoinSet},
 };
 use tokio::sync::mpsc::error::TrySendError;
 
-use crate::analyzer::{self, AnalyzeOptions};
+use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
 use crate::clock;
 use crate::model::JobId;
 use crate::repository::{self, ClaimedJob};
@@ -36,6 +36,8 @@ pub struct ManagerConfig {
     pub admit_channel_capacity: usize,
     /// 통지가 없어도 DB를 다시 확인하는 간격
     pub poll_interval: Duration,
+    /// 6주차: 실행 중인 Job이 진행량을 DB에 저장하는 간격 (JOB_CHECKPOINT_INTERVAL_MS)
+    pub checkpoint_interval: Duration,
     /// 이 backend 인스턴스의 이름. jobs.owner_id에 기록한다 (9주차 복구에서 쓴다).
     pub owner_id: String,
     pub input_dir: PathBuf,
@@ -68,7 +70,7 @@ pub enum AdmitError {
 
 #[derive(Debug)]
 pub enum ManagerCommand {
-    /// Job 접수 요청. 결과(저장한 JobId 또는 거절 이유)를 reply로 돌려보낸다. (6주차에 취소 명령이 추가된다)
+    /// Job 접수 요청. 결과(저장한 JobId 또는 거절 이유)를 reply로 돌려보낸다. (7주차에 실행 중 취소 명령이 추가된다)
     Admit {
         req: AdmitRequest,
         reply: oneshot::Sender<Result<JobId, AdmitError>>,
@@ -122,6 +124,7 @@ struct JobContext {
     pool: MySqlPool,
     input_dir: PathBuf,
     analyze_options: AnalyzeOptions,
+    checkpoint_interval: Duration,
     debug_panic_pattern: Option<String>,
 }
 
@@ -261,6 +264,7 @@ impl Manager {
             pool: self.pool.clone(),
             input_dir: self.config.input_dir.clone(),
             analyze_options: self.config.analyze_options,
+            checkpoint_interval: self.config.checkpoint_interval,
             debug_panic_pattern: self.config.debug_panic_pattern.clone(),
         };
         let (job_id, version) = (job.id, job.version);
@@ -332,7 +336,7 @@ async fn run_job(job: ClaimedJob, ctx: JobContext) {
     }
 
     let outcome = match analyzer::resolve_input_path(&ctx.input_dir, &job.input_key) {
-        Ok(path) => analyzer::analyze_file(&path, &job.contains, ctx.analyze_options).await,
+        Ok(path) => analyze_with_checkpoints(&path, &job, &ctx).await,
         Err(e) => Err(e),
     };
 
@@ -354,5 +358,62 @@ async fn run_job(job: ClaimedJob, ctx: JobContext) {
         Ok(true) => println!("job {}: SAVED - {what}", job.id.to_external()),
         Ok(false) => println!("job {}: NOT saved ({what}), state changed by someone else", job.id.to_external()),
         Err(e) => println!("job {}: saved FAILED ({what}), left running: {e}", job.id.to_external()),
+    }
+}
+
+/// 분석하면서 checkpoint_interval마다 마지막 진행량을 DB에 저장한다 (6주차).
+// - 같은 task 안에서 기다리는 함수라 빌려도 된다(&Path, &ClaimedJob, &JobContext). spawn하지 않기 때문이다.
+//   run_job이 'static이어야 했던 것(4주차)과 비교해 보자.
+// - checkpoint 저장이 실패해도 분석은 계속한다. 진행량은 확정 결과가 아니라 "마지막으로 본 값"이다.
+//   대신 로그를 남긴다 (조용히 버리지 않는다).
+// TODO(6주차-2): 구현하세요. 지금은 checkpoint 없이 분석만 한다 (Job은 정상 동작).
+// 1. let (tx, rx) = watch::channel(Stats::default());
+//    let analysis = analyzer::analyze_file(path, &job.contains, ctx.analyze_options, Some(&tx));
+//    tokio::pin!(analysis);
+// 2. let mut tick = tokio::time::interval(ctx.checkpoint_interval);
+// 3. loop + tokio::select!
+//    - result = &mut analysis => return result
+//    - _ = tick.tick() => repository::save_progress(&ctx.pool, job.id, job.version, *rx.borrow(), clock::now_kst())
+//      결과: Ok(true) 저장, Ok(false) 상태가 바뀜(running이 아님), Err(e) 로그
+// 질문:
+// - analysis를 select!에 그냥 넣지 않고 pin!한 뒤 &mut analysis로 넘기는 이유는?
+//   (넣을 때마다 새로 만들면? 진 분기의 Future는 drop된다 — 5주차 run()의 select!와 무엇이 다른가)
+// - tick 분기에서 save_progress를 .await하는 동안 분석은 진행되나? (같은 task, poll하는 쪽이 하나)
+//   그래도 괜찮은 이유와, 괜찮지 않게 되는 조건은?
+// - interval의 첫 tick은 언제 오나? 시작 직후 0 진행량을 저장하는 것이 필요한가?
+// - 값이 바뀌지 않았으면(rx.has_changed()) 저장을 건너뛸까? N개 Job × 초당 1회가 P에 주는 부담 (5주차)
+// - *rx.borrow()로 값을 복사해 두고 .await한다. borrow()가 돌려주는 Ref를 .await 너머로 들고 있으면? (Send, lock)
+async fn analyze_with_checkpoints(
+    path: &Path,
+    job: &ClaimedJob,
+    ctx: &JobContext,
+) -> Result<Stats, AnalyzeFileError> {
+    let (tx, rx) = watch::channel(Stats::default());
+    let analysis = analyzer::analyze_file(
+            path, &job.contains, ctx.analyze_options, Some(&tx)
+        );
+    
+    tokio::pin!(analysis);
+    let mut tick = tokio::time::interval(ctx.checkpoint_interval);
+
+    loop {
+        tokio::select! {
+            result = &mut analysis => return result,
+            _ = tick.tick() => {
+                let stats = *rx.borrow();
+                let job_id = job.id;
+                match repository::save_progress(
+                    &ctx.pool, job.id, job.version, stats, clock::now_kst()
+                ).await {
+                    Ok(true) => {},
+                    Ok(false) => {
+                        eprintln!("manager::analyze_with_checkpoints() - Ok(false): Job_id: {job_id:?} progress NOT saved (state changed), stats: {stats:?}");
+                    },
+                    Err(e) => {
+                        eprintln!("manager::analyze_with_checkpoints() - Error: {e}, ob_id: {job_id:?}, stats: {stats:?}");
+                    },
+                }
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 전체 일정, 핵심 규칙, 인프라·배포, 작업 방식은 루트의 [`PLAN.md`](../PLAN.md)에 있습니다.
 
 - 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
-- 진행 상황 기준일: 2026-10-12
+- 진행 상황 기준일: 2026-11-02
 - 경로는 `backend/` 기준입니다 (`src/analyzer.rs` = `backend/src/analyzer.rs`).
 
 ---
@@ -17,13 +17,13 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/api.rs` | Router, handler, extractor | ✅ |
 | `src/probe.rs` | `Probe<F>`: poll 관찰용 Future wrapper | ✅ |
 | `src/clock.rs` | 서비스 시각 기준(KST): `now_kst`, `with_kst_offset` | ✅ 3주차 |
-| `src/analyzer.rs` | 파일 읽기와 통계 계산 | 🔶 |
+| `src/analyzer.rs` | 파일 읽기와 통계 계산, 청크마다 진행량 알림(watch) | ✅ 6주차 |
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001, 0002 |
 | `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
-| `src/repository.rs` | SQL 접근 | ✅ 3주차 |
+| `src/repository.rs` | SQL 접근 | ✅ 6주차 |
 | `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
-| `src/manager.rs` | 접수, 대기열, task 추적 | ✅ 4주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint | ✅ 6주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
 ## Job 상태 전이
@@ -338,21 +338,56 @@ POST /jobs ─ validate ─ manager.admit(req)
 
 ---
 
-## 6주차 — 진행량 checkpoint와 대기 Job 취소 ⬜ ← 다음 시작점
+## 6주차 — 진행량 checkpoint와 대기 Job 취소 ✅
 
 | 기능 / API | 입력 | 기능 | 출력 |
 |---|---|---|---|
 | checkpoint | `LineAnalyzer::stats()` | 일정 간격으로 진행 컬럼과 `updated_at` UPDATE | 조회 응답의 진행량 |
 | `POST /jobs/{id}/cancel` | Job ID | `cancel_requested` 저장 → Queued면 `cancelled` 확정 | **202** / 404 / 409 (이미 종료) |
 
-- [ ] 취소와 실행 시작의 경합: 둘 다 조건부 UPDATE → `rows_affected`로 승패 판정
-- [ ] 조회 스냅샷이 조금 늦을 수 있음을 `updated_at`으로 표시
+**설계 (2026-11-01 결정)**
+
+```
+run_job ─ analyze_with_checkpoints
+            watch::channel(Stats) ── analyze_file이 청크마다 stats()를 알림 (DB를 모른다)
+            pin!(analysis)
+            loop select!
+              ├─ &mut analysis 완료 → 결과 반환 → finish_succeeded / finish_failed (4주차 그대로)
+              └─ tick (JOB_CHECKPOINT_INTERVAL_MS, 기본 1000) → save_progress(마지막 값)  version은 올리지 않음
+
+POST /jobs/{id}/cancel ─ request_cancel (Manager를 거치지 않고 DB 조건부 UPDATE)
+   1. WHERE status='queued'  → cancelled 확정 (version+1)          → 202 cancelled  (claim과 경합: DB가 판정)
+   2. WHERE status IN (running, cancelling) → cancel_requested만    → 202 running    (실제 중단은 7주차)
+   3. 둘 다 0행 → SELECT status: cancelled → 202 (멱등) / 다른 최종 상태 → 409 / 없음 → 404
+```
+
+준비됨(Claude): `analyze_file`의 `progress: Option<&watch::Sender<Stats>>` 인자, `JOB_CHECKPOINT_INTERVAL_MS`(main.rs, compose.yaml, .env.example), `ManagerConfig/JobContext.checkpoint_interval`, `CancelOutcome`, `CancelAccepted`, `ApiError::JobAlreadyFinished`(409 `job_already_finished`), 라우트 `POST /jobs/{id}/cancel`, progress 테스트 2개(6주차-1 전에는 실패).
+
+구현 (TODO 번호 순서):
+- [x] 6주차-0 `repository::save_progress` (running·version 조건, version은 그대로)
+- [x] 6주차-1 `analyze_file`이 feed 뒤 progress 알림 — `send_replace` (`send`는 receiver가 없으면 값을 버린다)
+- [x] 6주차-2 `manager::analyze_with_checkpoints` (pin + `select!` + interval). 가드는 `let stats = *rx.borrow();`로 `.await` 전에 해제
+- [x] 6주차-3 `repository::request_cancel` (queued 확정 → running 의도 → 현재 상태 판정). 비최종·모르는 상태는 `CancelOutcome::Unexpected`
+- [x] 6주차-4 `api::cancel_job` (`CancelOutcome` → 202/404/409, `Unexpected` → 500 `corrupt_row`)
+- [x] 실험: 실행 중 조회에서 progress·`updated_at`이 간격마다 늘어남, queued 취소 후 시작되지 않음, 실행 중 취소는 계속 돌아 succeeded(+`cancel_requested`), 종료된 Job 409, 재취소 202
+
+- [x] 취소와 실행 시작의 경합: 둘 다 조건부 UPDATE → `rows_affected`로 승패 판정 (sqlx-mysql은 `CLIENT_FOUND_ROWS` → matched rows)
+- [x] 조회 스냅샷이 조금 늦을 수 있음을 `updated_at`으로 표시
+
+**실험 결과** (청크 64B, 지연 500ms, 간격 1000ms · 상세: [`notes/week-06.md`](../notes/week-06.md))
+
+| 관찰 | 결과 |
+|---|---|
+| checkpoint | 0 → 128 → … → 768 (1초마다 +128), `updated_at` .367~.372 고정 격자, succeeded에서 824 |
+| 대기 취소 | 202 `cancelled`, 이후 claim 로그 없음, progress 0 |
+| 실행 중 취소 | 202 `running` → 끝까지 돌아 succeeded + `cancel_requested: true` (7주차 과제) |
+| 재취소 / 종료 후 / 없는 id / 잘못된 id | 202 / 409 / 404 / 400 |
 
 **완료 기준:** 취소가 확정된 대기 작업은 시작되지 않습니다.
 
 ---
 
-## 7주차 — 실행 중 취소와 timeout ⬜
+## 7주차 — 실행 중 취소와 timeout ⬜ ← 다음
 
 | | 내용 |
 |---|---|
@@ -426,6 +461,9 @@ POST /jobs ─ validate ─ manager.admit(req)
 | 404·405 같은 router 단계 응답은 `{"error": ...}` 형식이 아님 → fallback으로 통일할지 | 필요할 때 |
 | 실험 2(MySQL 정지 중 접수)의 오류 원인(DNS 실패/연결 거부)과 응답 시간 기록 | 8주차 DB 장애 때 |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
-| `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차 |
+| `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차에서 처리 |
+| `rows_affected` 판정은 sqlx-mysql의 `CLIENT_FOUND_ROWS`(matched rows)에 기댐. 드라이버·버전을 바꾸면 재확인 | 의존성 올릴 때 |
+| `save_progress`가 false/오류면 로그만 남기고 분석 계속 → 상태가 바뀌었으면 멈출지 | 7주차 |
+| 첫 `tick()`이 즉시 완료돼 시작 직후 0을 저장 → `interval_at`으로 미룰지 | 필요할 때 |
 | 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
 | handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |

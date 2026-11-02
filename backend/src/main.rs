@@ -52,6 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_queued: env_or("MAX_QUEUED_JOBS", 8)?,
         admit_channel_capacity: env_or("ADMIT_CHANNEL_CAPACITY", 16)?,
         poll_interval: Duration::from_secs(1),
+        // 6주차: 실행 중 진행량 저장 간격. N개 Job이 각각 이 간격마다 연결 하나를 잠깐 빌린다 (P와 함께 본다).
+        checkpoint_interval: Duration::from_millis(env_or("JOB_CHECKPOINT_INTERVAL_MS", 1000)?),
         // Docker는 컨테이너마다 hostname을 붙인다. 9주차 복구에서 "누가 실행하던 Job인가"를 구분한다.
         owner_id: std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_owned()),
         input_dir: input_dir.clone(),

@@ -224,6 +224,15 @@ pub struct JobAccepted {
     pub status: JobStatus,
 }
 
+/// POST /jobs/{id}/cancel 202 본문 (6주차).
+/// status는 취소 처리 직후의 상태다: queued였으면 cancelled, 실행 중이면 그대로 running(의도만 기록).
+#[derive(Debug, Serialize)]
+pub struct CancelAccepted {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub cancel_requested: bool,
+}
+
 /// GET /jobs/{id} 200 본문. 시각은 KST에 +09:00을 붙여 내보낸다 (예: 2026-10-17T11:00:00.123+09:00).
 #[derive(Debug, Serialize)]
 pub struct JobView {

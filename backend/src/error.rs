@@ -32,6 +32,8 @@ pub enum ApiError {
     AdmissionBusy,
     /// 5주차: Manager가 없다 (명령 채널이 닫혔거나 응답 없이 사라짐). 저장 여부를 알 수 없을 수 있다.
     ManagerUnavailable,
+    /// 6주차: 이미 최종 상태(succeeded, failed, timed_out)인 Job을 취소하려 함. cancelled는 멱등이라 여기 오지 않는다.
+    JobAlreadyFinished,
 }
 
 impl ApiError {
@@ -49,6 +51,7 @@ impl ApiError {
             ApiError::QueueFull => "queue_full",
             ApiError::AdmissionBusy => "admission_busy",
             ApiError::ManagerUnavailable => "manager_unavailable",
+            ApiError::JobAlreadyFinished => "job_already_finished",
         }
     }
 
@@ -61,6 +64,8 @@ impl ApiError {
             | ApiError::FieldTooLong
             | ApiError::InvalidJobId => StatusCode::BAD_REQUEST,
             ApiError::JobNotFound => StatusCode::NOT_FOUND,
+            // 요청은 올바르지만 Job의 현재 상태와 맞지 않는다
+            ApiError::JobAlreadyFinished => StatusCode::CONFLICT,
             // 계획서 §6: DB 준비 실패나 포화는 503
             ApiError::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::CorruptRow => StatusCode::INTERNAL_SERVER_ERROR,
