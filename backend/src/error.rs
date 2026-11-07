@@ -10,6 +10,8 @@ use axum::{
 };
 use serde::Serialize;
 
+use crate::model::JobId;
+
 #[derive(Debug)]
 pub enum ApiError {
     /// 본문이 JSON이 아니거나 필드가 빠짐/타입이 틀림 (axum JsonRejection)
@@ -34,6 +36,10 @@ pub enum ApiError {
     ManagerUnavailable,
     /// 6주차: 이미 최종 상태(succeeded, failed, timed_out)인 Job을 취소하려 함. cancelled는 멱등이라 여기 오지 않는다.
     JobAlreadyFinished,
+    /// 8주차: COMMIT을 보냈지만 결과를 모른다. 저장됐을 수도 있다.
+    /// 503(Database)은 "확실히 저장 안 됨, 다시 보내도 됨"으로 남겨 두고, 이것은 500 + job_id로 구분한다.
+    /// 클라이언트는 다시 보내기 전에 GET /jobs/{job_id}: 200이면 접수됨(다시 보내면 중복), 404면 안 됨.
+    CommitUnknown(JobId),
 }
 
 impl ApiError {
@@ -52,6 +58,7 @@ impl ApiError {
             ApiError::AdmissionBusy => "admission_busy",
             ApiError::ManagerUnavailable => "manager_unavailable",
             ApiError::JobAlreadyFinished => "job_already_finished",
+            ApiError::CommitUnknown(_) => "commit_unknown",
         }
     }
 
@@ -68,7 +75,7 @@ impl ApiError {
             ApiError::JobAlreadyFinished => StatusCode::CONFLICT,
             // 계획서 §6: DB 준비 실패나 포화는 503
             ApiError::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::CorruptRow => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::CorruptRow | ApiError::CommitUnknown(_) => StatusCode::INTERNAL_SERVER_ERROR,
             // 계획서 §6: 대기열이 가득 찼으면 유효한 요청이라도 503으로 거절한다
             ApiError::QueueFull | ApiError::AdmissionBusy | ApiError::ManagerUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -93,6 +100,7 @@ impl From<crate::manager::AdmitError> for ApiError {
             AdmitError::QueueFull => ApiError::QueueFull,
             AdmitError::ManagerGone => ApiError::ManagerUnavailable,
             AdmitError::Database(e) => ApiError::Database(e),
+            AdmitError::CommitUnknown(job_id) => ApiError::CommitUnknown(job_id),
         }
     }
 }
@@ -100,6 +108,9 @@ impl From<crate::manager::AdmitError> for ApiError {
 #[derive(Serialize)]
 struct ErrorBody {
     error: &'static str,
+    /// 8주차: commit_unknown일 때만. 클라이언트가 GET으로 확인할 id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
 }
 
 // handler가 Result<_, ApiError>를 반환하면 axum이 Err 쪽을 이 구현으로 응답으로 바꾼다.
@@ -109,6 +120,10 @@ impl IntoResponse for ApiError {
         if let ApiError::Database(e) = &self {
             tracing::warn!(error = %e, "api: database error");
         }
-        (self.status(), Json(ErrorBody { error: self.code() })).into_response()
+        let job_id = match &self {
+            ApiError::CommitUnknown(id) => Some(id.to_external()),
+            _ => None,
+        };
+        (self.status(), Json(ErrorBody { error: self.code(), job_id })).into_response()
     }
 }

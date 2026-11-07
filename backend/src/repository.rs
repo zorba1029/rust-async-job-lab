@@ -5,6 +5,7 @@
 
 use chrono::NaiveDateTime;
 use sqlx::MySqlPool;
+use std::time::Duration;
 
 use crate::analyzer::Stats;
 use crate::model::{JobId, JobStatus};
@@ -44,8 +45,38 @@ pub struct NewJob<'a> {
     pub now: NaiveDateTime,
 }
 
+/// 8주차: insert_queued 실패를 "확실히 저장 안 됨"과 "모름"으로 나눈다.
+#[derive(Debug)]
+pub enum InsertError {
+    /// begin 또는 INSERT에서 실패. COMMIT을 보내지 않았으므로 tx가 drop되며 rollback된다 → 저장되지 않았다.
+    /// 클라이언트가 다시 보내도 중복이 생기지 않는다 (503 database_unavailable).
+    NotStored(sqlx::Error),
+    /// COMMIT을 보냈지만 결과를 받지 못했다 (오류 또는 timeout). DB는 commit했을 수도, 안 했을 수도 있다.
+    /// INSERT에서 이미 id를 받았으므로 함께 돌려준다 → 500 commit_unknown + job_id (클라이언트는 GET으로 확인).
+    CommitUnknown { job_id: JobId, reason: String },
+}
+
 /// Queued 레코드를 넣고 commit한다. Ok를 반환했다면 commit까지 끝난 것이다.
-pub async fn insert_queued(pool: &MySqlPool, job: &NewJob<'_>) -> Result<JobId, sqlx::Error> {
+// 8주차:
+// - commit_timeout: COMMIT 응답을 기다리는 최대 시간 (DB_OP_TIMEOUT_MS). 이 함수는 Manager 루프 안에서 불린다.
+// - debug_commit_delay: 실험용. INSERT 뒤 COMMIT 전에 쉰다 (JOB_DEBUG_COMMIT_DELAY_MS). 이 사이에 mysql을 pause한다.
+// TODO(8주차-4): 실패를 InsertError로 나눈다. 지금은 모든 실패를 NotStored로 본다 (= COMMIT 실패도 "저장 안 됨"이라고 거짓말).
+// 1. begin, INSERT 실패 → NotStored(e) (지금처럼)
+// 2. COMMIT은 tokio::time::timeout(commit_timeout, tx.commit())으로 감싼다.
+//    Ok(Ok(())) → Ok(job_id) / Ok(Err(e)) → CommitUnknown { job_id, reason: e.to_string() }
+//    Err(Elapsed) → CommitUnknown { job_id, reason: format!("commit timed out after {commit_timeout:?}") }
+//    (job_id는 INSERT 결과의 last_insert_id로 COMMIT 전에 만든다)
+// 질문:
+// - INSERT 오류는 왜 "확실히 안 됨"이고 COMMIT 오류는 왜 "모름"인가? (COMMIT이 DB에 도착했는지, 처리됐는지, 응답만 잃었는지)
+// - COMMIT을 timeout으로 drop하면 tx는 어떻게 되나? 연결은? (sqlx: drop된 Transaction은 rollback을 예약한다.
+//   그런데 COMMIT이 이미 DB에 도착했다면? 실험으로 확인)
+// - 이 함수가 COMMIT을 기다리는 동안 Manager 루프는? commit_timeout이 없다면?
+pub async fn insert_queued(
+    pool: &MySqlPool,
+    job: &NewJob<'_>,
+    commit_timeout: Duration,
+    debug_commit_delay: Duration,
+) -> Result<JobId, InsertError> {
     // - begin: pool에서 연결을 빌리고 BEGIN. pool이 꽉 차면 여기서 acquire_timeout(3초)까지 기다린다.
     //   begin ~ commit 동안 연결은 tx가 소유하므로 pool은 그 연결을 다른 요청에 주지 못한다.
     // - ?는 컬럼 순서대로 bind와 짝지어진다. 타입이 같으면 순서가 틀려도 오류 없이 다른 컬럼에 들어간다.
@@ -56,26 +87,47 @@ pub async fn insert_queued(pool: &MySqlPool, job: &NewJob<'_>) -> Result<JobId, 
     // 관찰(3주차, pool 크기 1): 정상 begin 3ms / insert 16ms / commit 6ms (모두 소켓 응답 대기, I/O driver가 깨움).
     //   pool 포화 중에는 begin만 3,005ms 뒤 PoolTimedOut이고 insert·commit은 실행되지 않았다.
     // --let mut tx = pool.begin().await?;
-    let mut tx = Probe::new("tx.begin", pool.begin()).await?;
+    let mut tx = Probe::new("tx.begin", pool.begin())
+        .await
+        .map_err(InsertError::NotStored)?;
     let sql_result = Probe::new(
-        "tx.insert",
-        sqlx::query(
-            "INSERT INTO jobs (input_key, contains, status, created_at, timeout_ms, updated_at) \
-                                 VALUES (?, ?, ?, ?, ?, ?)",
+            "tx.insert",
+            sqlx::query(
+                "INSERT INTO jobs (input_key, contains, status, created_at, timeout_ms, updated_at) \
+                                    VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(job.input_key)
+            .bind(job.contains)
+            .bind(JobStatus::Queued.as_str())
+            .bind(job.now) //- created_at
+            .bind(job.timeout_ms)
+            .bind(job.now) //- updated_at
+            .execute(&mut *tx),
         )
-        .bind(job.input_key)
-        .bind(job.contains)
-        .bind(JobStatus::Queued.as_str())
-        .bind(job.now) //- created_at
-        .bind(job.timeout_ms)
-        .bind(job.now) //- updated_at
-        .execute(&mut *tx),
-    )
-    .await?;
+        .await
+        .map_err(InsertError::NotStored)?;
 
-    Probe::new("tx.commit", tx.commit()).await?;
+    // 8주차 실험용: 여기서 쉬는 동안 `docker compose pause mysql` → COMMIT이 응답 없는 DB로 간다.
+    if !debug_commit_delay.is_zero() {
+        tracing::info!(delay = ?debug_commit_delay, "insert_queued: debug delay before commit");
+        tokio::time::sleep(debug_commit_delay).await;
+    }
+    
+    let job_id = JobId(sql_result.last_insert_id());
 
-    Ok(JobId(sql_result.last_insert_id()))
+    match tokio::time::timeout( 
+            commit_timeout, 
+            Probe::new("tx.commit", tx.commit())).await {
+        Ok(Ok(())) => Ok(job_id),
+        Ok(Err(e)) => Err(InsertError::CommitUnknown {
+            job_id,
+            reason: e.to_string(),
+        }),
+        Err(_elapsed) => Err(InsertError::CommitUnknown {
+            job_id,
+            reason: format!("commit timed out after {commit_timeout:?}"),
+        }),
+    }
 }
 
 /// id로 한 행을 읽는다. 없으면 Ok(None).
@@ -106,10 +158,10 @@ pub async fn get_job(pool: &MySqlPool, id: JobId) -> Result<Option<JobRow>, sqlx
                     matching_lines, updated_at \
              FROM jobs \
              WHERE id = ? ",
-    )
-    .bind(id.0)
-    .fetch_optional(pool)
-    .await?;
+        )
+        .bind(id.0)
+        .fetch_optional(pool)
+        .await?;
 
     Ok(result)
 }
@@ -151,9 +203,9 @@ pub async fn claim_next_queued(
              WHERE status = 'queued' 
              ORDER BY created_at, id 
              LIMIT 1 ",
-    )
-    .fetch_optional(pool)
-    .await?;
+        )
+        .fetch_optional(pool)
+        .await?;
 
     let job_tuple = match job_row {
         Some(job_tuple) => job_tuple,
@@ -303,10 +355,10 @@ pub async fn get_result(pool: &MySqlPool, job_id: JobId) -> Result<Option<Stats>
         "SELECT bytes_read, lines_scanned, matching_lines 
              FROM job_results 
              WHERE job_id = ?",
-    )
-    .bind(job_id.0)
-    .fetch_optional(pool)
-    .await?;
+        )
+        .bind(job_id.0)
+        .fetch_optional(pool)
+        .await?;
 
     // let stats = job_row.map(|job| {
     let stats = job_row.map(|(bytes_read, lines_scanned, matching_lines)| Stats {

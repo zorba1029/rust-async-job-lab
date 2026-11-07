@@ -70,6 +70,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         debug_panic_pattern: std::env::var("JOB_DEBUG_PANIC_PATTERN")
             .ok()
             .filter(|p| !p.is_empty()),
+        // 8주차: DB 장애. 실험 B(DB가 1초 뒤 복구)를 살리는 정도의 짧은 예산. 그동안 Job은 실행 자리(N)를 차지한다.
+        finish_retry: Duration::from_millis(env_or("JOB_FINISH_RETRY_MS", 10_000)?),
+        // checkpoint는 "마지막 값"이라 놓쳐도 다음 tick이 있다. 분석을 오래 붙잡지 않게 짧게.
+        checkpoint_timeout: Duration::from_millis(env_or("JOB_CHECKPOINT_TIMEOUT_MS", 500)?),
+        // Manager 루프의 DB 한 번(claim, list_cancelling, 접수 commit). acquire_timeout(3초)보다 짧아야 의미가 있다.
+        db_op_timeout: Duration::from_millis(env_or("DB_OP_TIMEOUT_MS", 1000)?),
+        debug_commit_delay: Duration::from_millis(env_or("JOB_DEBUG_COMMIT_DELAY_MS", 0)?),
     };
     info!(
         n_max_running = manager_config.max_running,

@@ -4,7 +4,7 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 전체 일정, 핵심 규칙, 인프라·배포, 작업 방식은 루트의 [`PLAN.md`](../PLAN.md)에 있습니다.
 
 - 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
-- 진행 상황 기준일: 2026-11-07
+- 진행 상황 기준일: 2026-11-08
 - 경로는 `backend/` 기준입니다 (`src/analyzer.rs` = `backend/src/analyzer.rs`).
 
 ---
@@ -21,9 +21,9 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001, 0002 |
 | `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
-| `src/repository.rs` | SQL 접근 | ✅ 7주차 |
-| `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
-| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint, 취소 토큰·timeout | ✅ 7주차 |
+| `src/repository.rs` | SQL 접근, 접수 COMMIT 결과 불명확 분류 | ✅ 8주차 |
+| `src/error.rs` | 서비스 오류 → HTTP 응답 (`commit_unknown` 500 + job_id) | ✅ 8주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint, 취소 토큰·timeout, DB timeout·최종 저장 재시도 | ✅ 8주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
 ## Job 상태 전이
@@ -443,7 +443,7 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 
 ---
 
-## 8주차 — DB 장애 처리 ⬜
+## 8주차 — DB 장애 처리 ✅
 
 | | 내용 |
 |---|---|
@@ -451,9 +451,42 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | **기능** | 접수·실행 시작 제한, retry 횟수·시간 제한, 결과 불명확 상태 기록 |
 | **출력** | `/ready` 503, 접수 503, 관찰 가능한 "저장 대기" 상태 |
 
-- [ ] commit 성공 여부를 모르는 경우와 아예 전송되지 않은 경우를 구분
-- [ ] SQL Future를 drop해도 서버의 쿼리·commit이 취소됐다고 단정하지 않음
-- [ ] 자동 재전송으로 인한 중복 실행 경계 기록
+**시작 전 관찰 (2026-11-07, 지금 코드 그대로)**
+
+| 실험 | 결과 |
+|---|---|
+| A `stop mysql` + API | health 200 / ready·GET·POST 503, 모두 약 7ms (DNS 실패 → 패킷을 보내기 전 실패 = 확실히 저장 안 됨) |
+| B 실행 중 `stop` 10초 | 분석은 끝까지(824B) 했지만 `finish_succeeded` 1회 실패 → 결과 유실, DB는 `running` 200B로 영원히 남음 (DB는 1초 뒤 복구) |
+| C 실행 중 `pause` 15초 | tick마다 `save_progress`가 acquire 3초 대기 → 분석도 3초씩 멈춤 (`file.read total_ms=3007ms`), 밀린 tick 몰아치기, Manager의 claim·list도 3초씩 막힘. 8.5초 Job이 22초 |
+
+**설계 (2026-11-07 결정): timeout은 기다리기를 그만둘 뿐, 보낸 쿼리·commit을 되돌리지 않는다**
+
+| DB 작업 | timeout 뒤 실제로 반영됐을 수 있나 | 다시 해도 안전한가 | 처리 |
+|---|---|---|---|
+| `list_cancelling` (읽기) | 무관 | ✅ | timeout (8주차-3) |
+| `save_progress` (덮어쓰기) | 예 | ✅ 다음 tick이 덮음 | timeout + tick Skip (8주차-2) |
+| `finish_*` (version+1) | 예 | ✅ 두 번째는 0행 (fencing) | 예산 안 재시도 (8주차-1) |
+| `claim_next_queued` | 예 → 주인 없는 running | 🔶 | timeout + 불명확 warn → 9주차 복구 (8주차-3) |
+| `insert_queued` (POST) | 예 → 재전송 시 중복 Job | ❌ | 500 `commit_unknown` + job_id, 503은 "확실히 안 됨" (8주차-4) |
+
+준비됨(Claude): tracing 도입(별도 커밋), 설정 `JOB_FINISH_RETRY_MS`(10000) · `JOB_CHECKPOINT_TIMEOUT_MS`(500) · `DB_OP_TIMEOUT_MS`(1000) · `JOB_DEBUG_COMMIT_DELAY_MS`(0), `save_with_retry` 뼈대(1회 시도)와 `run_job` 호출부(클로저), 테스트 3개(8주차-1 전에는 2개 실패, `start_paused` 가상 시간), checkpoint interval `MissedTickBehavior::Skip`, `InsertError{NotStored, CommitUnknown}`, `AdmitError::CommitUnknown`, `ApiError::CommitUnknown`(500, 본문에 job_id), 실험용 commit 지연.
+
+구현 (TODO 번호 순서):
+- [x] 8주차-1 manager: `save_with_retry` (backoff 200ms→×2→최대 2s, 예산 안, Err만 재시도)
+  - 실험 B 다시(job-967): stop 중 재시도 5회(200ms→2s) → 6번째에 succeeded 824B (첫 실패 후 5.05s)
+- [x] 8주차-2 manager: checkpoint `save_progress`를 timeout으로
+  - 실험 C 다시(job-968, pause 15s): checkpoint 500ms timeout × 10, 분석 13.5s(전 22s) → succeeded. 최종 저장 시도 1회가 acquire 3s(예산은 시도 길이를 막지 않음). Manager의 claim·list는 여전히 3s씩 막힘
+- [x] 8주차-3 manager: claim·list_cancelling을 timeout으로 (claim은 불명확 warn)
+  - 실험 C 다시(job-969): Manager warn 간격 3s → 1s (list·claim 번갈아, 루프는 여전히 쉬지 못함). 연결 대기 중 timeout이라 claim 불명확 warn은 이번엔 오탐, 새 주인 없는 running 없음 (running 1건은 8주차 전 job-964)
+- [x] 8주차-4 repository: `insert_queued`가 COMMIT 실패·timeout을 `CommitUnknown`으로
+  - 실험(job-970, commit 지연 5s + pause): POST 6.0s 뒤 500 commit_unknown + job_id → unpause 0.13s 뒤 claim, GET 200 running → succeeded. **500을 받았지만 저장·실행됨** (보낸 COMMIT은 소켓 버퍼에 남아 unpause 후 처리)
+- [x] 실험: B 다시 → succeeded, C 다시 → 분석이 멈추지 않음, commit 지연 + pause → 500 commit_unknown 뒤 GET 200 (실제 저장됨)
+  - claim 불명확 → 주인 없는 running 재현은 생략 (UPDATE 응답 대기 중 timeout만 해당, 실험용 지연이 더 필요). 실물 job-964가 9주차 복구 대상
+  - 기록: [`notes/week-08.md`](../notes/week-08.md)
+
+- [x] commit 성공 여부를 모르는 경우와 아예 전송되지 않은 경우를 구분 (begin·INSERT 실패 503 / COMMIT 실패·timeout 500 + job_id)
+- [x] SQL Future를 drop해도 서버의 쿼리·commit이 취소됐다고 단정하지 않음 (job-970: timeout 500 뒤 commit·실행됨)
+- [x] 자동 재전송으로 인한 중복 실행 경계 기록 (500이면 GET으로 확인 후 재전송. 근본 해결 idempotency key는 범위 밖)
 
 **완료 기준:** health와 ready를 구분하고, 결과 불명확 상태를 숨기지 않습니다.
 
@@ -495,11 +528,11 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `insert_queued`의 `Probe`(tx.begin/insert/commit) — 관찰용으로 남겨 둠. 로그가 많아지면 제거 | 필요할 때 |
 | Manager 자체 panic 감시: `JoinHandle`을 버려서 Manager가 죽어도 모름. 감시하거나 프로세스를 내릴지 | 10주차 |
-| `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 | 9주차 복구 |
+| `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 → 8주차: 예산(10s) 안 재시도. 예산을 넘기면 여전히 남음 (job-964) | 9주차 복구 |
 | 많은 Job이 동시에 끝나면 pool 크기 1에서 결과 저장이 줄을 섬 (N과 P) | 5주차 |
 | `model.rs`의 `validate_v1`~`v3`, `ensure` 실험 코드 (쓰이지 않음 경고) | 정리할 때 |
 | 404·405 같은 router 단계 응답은 `{"error": ...}` 형식이 아님 → fallback으로 통일할지 | 필요할 때 |
-| 실험 2(MySQL 정지 중 접수)의 오류 원인(DNS 실패/연결 거부)과 응답 시간 기록 | 8주차 DB 장애 때 |
+| 실험 2(MySQL 정지 중 접수)의 오류 원인(DNS 실패/연결 거부)과 응답 시간 기록 | 8주차에서 처리 (DNS 실패 약 7ms) |
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
 | `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차에서 처리 |
 | `rows_affected` 판정은 sqlx-mysql의 `CLIENT_FOUND_ROWS`(matched rows)에 기댐. 드라이버·버전을 바꾸면 재확인 | 의존성 올릴 때 |
@@ -508,3 +541,9 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | 첫 `tick()`이 즉시 완료돼 시작 직후 0을 저장 → `interval_at`으로 미룰지 | 필요할 때 |
 | 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
 | handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |
+| DB 장애 중 Manager가 루프마다 claim 시도 (쉬지 못함) → claim 실패 후 백오프할지 | 필요할 때 |
+| 접수(insert+commit)가 Manager 루프 안에서 실행 → COMMIT 대기 동안 Manager 정지 (상한 = `DB_OP_TIMEOUT_MS`) | 필요할 때 |
+| 중복 접수 근본 해결: idempotency key (요청 id + UNIQUE) | 범위 밖 |
+| claim 불명확 warn 오탐 (연결 대기 timeout도 같은 warn) → acquire와 쿼리 timeout을 나눌지 | 필요할 때 |
+| `finish_*` 시도 하나에는 timeout 없음 → 예산이 실제 시간의 상한이 아님 (시도 1회 = acquire 3s) | 필요할 때 |
+| 코드의 `TODO(8주차-N)` 표식·주석 처리한 옛 코드 정리 | 커밋 전 |

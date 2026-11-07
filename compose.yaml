@@ -74,6 +74,11 @@ services:
       JOB_TIMEOUT_MS: ${JOB_TIMEOUT_MS:-60000}          # 7주차: Job 실행 예산 (넘으면 timed_out)
       # 8주차: 로그 필터 (tracing). Probe까지 보려면 info,async_job_lab::probe=debug
       RUST_LOG: ${RUST_LOG:-info}
+      # 8주차: DB 장애
+      JOB_FINISH_RETRY_MS: ${JOB_FINISH_RETRY_MS:-10000}         # 최종 저장 재시도 전체 예산
+      JOB_CHECKPOINT_TIMEOUT_MS: ${JOB_CHECKPOINT_TIMEOUT_MS:-500}  # checkpoint 한 번을 기다리는 최대 시간
+      DB_OP_TIMEOUT_MS: ${DB_OP_TIMEOUT_MS:-1000}                # Manager의 claim·list·접수 commit 한 번의 최대 대기
+      JOB_DEBUG_COMMIT_DELAY_MS: ${JOB_DEBUG_COMMIT_DELAY_MS:-0}  # 실험용: 접수 INSERT와 COMMIT 사이에 쉬는 시간
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

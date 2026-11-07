@@ -18,6 +18,14 @@
 //       └─► Manager: Cancel 명령 → tokens[id].cancel()        (빠른 경로)
 //     Manager tick ─ list_cancelling(DB) → tokens[id].cancel() (통지가 누락돼도 결국 전달)
 //     Job task: select!의 token.cancelled() 분기 → 분석 Future drop → finish_stopped(cancelled)
+// - 8주차: DB 장애. timeout은 "기다리기를 그만둔다"일 뿐, 보낸 쿼리나 commit을 되돌리지 않는다 (계획서 §3).
+//   그래서 작업마다 "timeout 뒤에 무엇이 안전한가"가 다르다.
+//     작업              종류                 처리
+//     list_cancelling   읽기                 timeout만 (다음 tick에 다시 읽는다)
+//     save_progress     덮어쓰기             timeout + MissedTickBehavior::Skip (놓쳐도 다음 값이 있다)
+//     finish_*          version+1 fencing    제한된 재시도. commit이 됐는데 응답만 잃었다면 재시도는 Ok(false)
+//     claim             queued → running     timeout + warn ("주인 없는 running"일 수 있다 → 9주차 복구)
+//     insert_queued     새 행                COMMIT 결과 모름 → 500 commit_unknown + job_id
 
 use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use sqlx::MySqlPool;
@@ -51,6 +59,14 @@ pub struct ManagerConfig {
     pub analyze_options: AnalyzeOptions,
     /// 실험용: contains가 이 값이면 Job task가 panic한다.
     pub debug_panic_pattern: Option<String>,
+    /// 8주차: 최종 저장(finish_*) 재시도 전체 예산 (JOB_FINISH_RETRY_MS)
+    pub finish_retry: Duration,
+    /// 8주차: checkpoint 저장 한 번을 기다리는 최대 시간 (JOB_CHECKPOINT_TIMEOUT_MS)
+    pub checkpoint_timeout: Duration,
+    /// 8주차: Manager 루프의 DB 한 번(claim, list_cancelling, 접수 commit) 최대 대기 (DB_OP_TIMEOUT_MS)
+    pub db_op_timeout: Duration,
+    /// 8주차 실험용: 접수 INSERT와 COMMIT 사이에 쉬는 시간 (JOB_DEBUG_COMMIT_DELAY_MS)
+    pub debug_commit_delay: Duration,
 }
 
 /// 접수할 Job의 입력. handler가 만들어 Manager task에게 넘긴다.
@@ -71,8 +87,10 @@ pub enum AdmitError {
     QueueFull,
     /// Manager가 없다: 채널이 닫혔거나, 회신(oneshot)을 보내지 않고 사라졌다.
     ManagerGone,
-    /// count 또는 insert/commit 실패. commit 응답만 유실됐을 수도 있다 (8주차).
+    /// count, begin, INSERT 실패. COMMIT을 보내지 않았으므로 저장되지 않았다 → 503 (다시 보내도 됨)
     Database(sqlx::Error),
+    /// 8주차: COMMIT을 보냈지만 결과를 모른다. 저장됐을 수도 있다 → 500 commit_unknown + job_id
+    CommitUnknown(JobId),
 }
 
 #[derive(Debug)]
@@ -152,6 +170,10 @@ struct JobContext {
     analyze_options: AnalyzeOptions,
     checkpoint_interval: Duration,
     debug_panic_pattern: Option<String>,
+    /// 8주차: 최종 저장 재시도 예산
+    finish_retry: Duration,
+    /// 8주차: checkpoint 한 번의 최대 대기
+    checkpoint_timeout: Duration,
 }
 
 pub struct Manager {
@@ -270,10 +292,23 @@ impl Manager {
             timeout_ms: req.timeout_ms,
             now: clock::now_kst(),
         };
-        let job_id = repository::insert_queued(&self.pool, &new_job)
-            .await
-            .map_err(|e| AdmitError::Database(e))?;
-    
+        // 8주차: "확실히 저장 안 됨"(NotStored)과 "모름"(CommitUnknown)을 구분해 올린다.
+        let job_id = match repository::insert_queued(
+            &self.pool,
+            &new_job,
+            self.config.db_op_timeout,
+            self.config.debug_commit_delay,
+        )
+        .await
+        {
+            Ok(job_id) => job_id,
+            Err(repository::InsertError::NotStored(e)) => return Err(AdmitError::Database(e)),
+            Err(repository::InsertError::CommitUnknown { job_id, reason }) => {
+                warn!(job_id = %job_id.to_external(), %reason, "admit: commit result unknown, job may or may not be stored");
+                return Err(AdmitError::CommitUnknown(job_id));
+            }
+        };
+
         info!(job_id = %job_id.to_external(), queued = count + 1, max_queued = self.config.max_queued, "job admitted");
 
         Ok(job_id)
@@ -283,16 +318,39 @@ impl Manager {
     // - 자리(N = max_running)가 남는 동안만 claim한다. 이것이 동시 실행 수 한도다 (실험 B: 2개 running + 1개 queued).
     //   N은 runtime worker 수(W)와 별개다. Job은 대부분 Pending이라 W=2로도 N개를 함께 진행할 수 있다.
     // - DB 오류면 이번에는 멈추고 다음 tick(1초)에 다시 시도한다. 원인은 로그로 남긴다.
+    // TODO(8주차-3): claim을 tokio::time::timeout(self.config.db_op_timeout, ...)으로 감싼다.
+    // - 실험 C(pause): claim 한 번이 acquire_timeout(3초)만큼 Manager 루프를 붙잡았다 (접수·취소·완료 수집도 멈춤).
+    // - Ok(Ok(Some)) / Ok(Ok(None)) / Ok(Err(e)) → 지금과 같다
+    // - Err(Elapsed) → warn!("claim timed out, result unknown, job may be left running without owner task") 후 break
+    // 질문:
+    // - claim의 UPDATE가 DB에 도착해 commit됐는데 응답만 늦었다면, 그 Job은 어떤 상태로 남나? 누가 실행하나?
+    //   (status=running, owner=우리, 그런데 task는 없다 → 9주차 재시작 복구가 정리)
+    // - 그래서 claim은 finish_*처럼 재시도하면 안 되나? 다시 claim하면 무엇을 집나?
     async fn start_ready_jobs(&mut self) {
         while self.running.len() < self.config.max_running {
-            match repository::claim_next_queued(&self.pool, &self.config.owner_id, clock::now_kst()).await {
-                Ok(Some(job)) => self.spawn_job(job),
-                Ok(None) => break,  //-- queue empty
-                Err(e) => {
+            match tokio::time::timeout(
+                self.config.db_op_timeout, 
+                repository::claim_next_queued(&self.pool, &self.config.owner_id, clock::now_kst())
+            ).await {
+                Ok(Ok(Some(job))) => self.spawn_job(job),
+                Ok(Ok(None)) => break,  //-- queue empty
+                Ok(Err(e)) => {
                     warn!(error = %e, "claim failed, retry on next tick");
                     break;
                 }
-            }
+                Err(_elapsed) => {
+                    warn!(timeout = ?self.config.db_op_timeout, "claim timed out, result unknown, job may be left running without owner task");
+                    break;
+                }
+            } 
+            // match repository::claim_next_queued(&self.pool, &self.config.owner_id, clock::now_kst()).await {
+            //     Ok(Some(job)) => self.spawn_job(job),
+            //     Ok(None) => break,  //-- queue empty
+            //     Err(e) => {
+            //         warn!(error = %e, "claim failed, retry on next tick");
+            //         break;
+            //     }
+            // }
         }
     }
 
@@ -304,6 +362,8 @@ impl Manager {
             analyze_options: self.config.analyze_options,
             checkpoint_interval: self.config.checkpoint_interval,
             debug_panic_pattern: self.config.debug_panic_pattern.clone(),
+            finish_retry: self.config.finish_retry,
+            checkpoint_timeout: self.config.checkpoint_timeout,
         };
         let (job_id, version) = (job.id, job.version);
         // TODO(7주차-2): 토큰을 self.tokens에 등록한다 (job_id → token). task에는 clone을 준다.
@@ -398,20 +458,39 @@ impl Manager {
     // - 실행 중인 Job이 없으면(self.tokens가 비었으면) DB를 읽지 않아도 된다. 왜?
     // 질문:
     // - 이 tick은 poll_interval(1초)마다 온다. 통지가 누락됐을 때 멈추기까지 최악의 지연은?
+    // TODO(8주차-3): list_cancelling도 timeout(self.config.db_op_timeout, ...)으로 감싼다.
+    // - Err(Elapsed) → warn!("list cancelling jobs timed out, retry on next tick")
+    // - 읽기라서 timeout 뒤에 남는 것이 없다. claim과 무엇이 다른가?
     async fn recheck_cancelling(&mut self) {
         if self.tokens.is_empty() {
             return;
         }
-        match repository::list_cancelling(&self.pool, &self.config.owner_id).await {
-            Ok(ids) => {
+        match tokio::time::timeout(
+                self.config.db_op_timeout, 
+                repository::list_cancelling(&self.pool, &self.config.owner_id)
+        ).await {
+            Ok(Ok(ids)) => {
                 for job_id in ids {
                     self.cancel_running(job_id, "tick");
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!(error = %e, "list cancelling jobs failed, retry on next tick");
             }
-        }
+            Err(_elapsed) => {
+                warn!(timeout = ?self.config.db_op_timeout, "list cancelling jobs timed out, retry on next tick");
+            }
+        };
+        // match repository::list_cancelling(&self.pool, &self.config.owner_id).await {
+        //     Ok(ids) => {
+        //         for job_id in ids {
+        //             self.cancel_running(job_id, "tick");
+        //         }
+        //     }
+        //     Err(e) => {
+        //         warn!(error = %e, "list cancelling jobs failed, retry on next tick");
+        //     }
+        // }
     }
 }
 
@@ -459,53 +538,105 @@ async fn run_job(job: ClaimedJob, ctx: JobContext, token: CancellationToken) {
         Err(e) => JobOutcome::Failed(e),
     };
 
-    // TODO(7주차-3, 뒷부분): Cancelled / TimedOut 분기를 구현한다.
-    // - repository::finish_stopped(&ctx.pool, job.id, job.version, JobStatus::Cancelled 또는 TimedOut, stats, now)
-    // - what: "cancelled: {stats:?}" / "timed_out: {stats:?}" (아래 로그에 그대로 쓰인다)
-    // - Ok(false)면? 다른 경로가 먼저 확정했다. 어떤 경로가 있나? (cancelling 중 succeeded? 9주차 복구?)
+    // 8주차: 최종 저장은 save_with_retry로 감싼다. 시도마다 새 쿼리 Future가 필요하므로 클로저(|| ...)를 넘긴다.
+    // - now도 시도마다 다시 잰다 (재시도한 시각이 finished_at이 된다).
+    let budget = ctx.finish_retry;
     let (saved, what) = match outcome {
-        JobOutcome::Succeeded(stats) => {
-            (
-                repository::finish_succeeded(&ctx.pool, &job, stats, clock::now_kst()).await,
-                format!("succeeded: {stats:?}"),
-            )
-        },
-        JobOutcome::Failed(e) => {
-            (
-                repository::finish_failed(
-                    &ctx.pool, job.id, job.version, e.code(), clock::now_kst()
-                )
-                .await,
-                format!("failed: {}", e.code()),
-            )
-        },
-        JobOutcome::Cancelled(stats) => {
-            // todo!("7주차-3: finish_stopped(Cancelled)")
-            (
+        JobOutcome::Succeeded(stats) => (
+            save_with_retry(budget, || {
+                repository::finish_succeeded(&ctx.pool, &job, stats, clock::now_kst())
+            })
+            .await,
+            format!("succeeded: {stats:?}"),
+        ),
+        JobOutcome::Failed(e) => (
+            save_with_retry(budget, || {
+                repository::finish_failed(&ctx.pool, job.id, job.version, e.code(), clock::now_kst())
+            })
+            .await,
+            format!("failed: {}", e.code()),
+        ),
+        JobOutcome::Cancelled(stats) => (
+            save_with_retry(budget, || {
                 repository::finish_stopped(
-                    &ctx.pool, job.id, job.version, JobStatus::Cancelled, stats, clock::now_kst()
+                    &ctx.pool, job.id, job.version, JobStatus::Cancelled, stats, clock::now_kst(),
                 )
-                .await,
-                format!("cancelled: {stats:?}"),
-            )
-        },
-        JobOutcome::TimedOut(stats) => {
-            // todo!("7주차-3: finish_stopped(TimedOut)")
-            (
+            })
+            .await,
+            format!("cancelled: {stats:?}"),
+        ),
+        JobOutcome::TimedOut(stats) => (
+            save_with_retry(budget, || {
                 repository::finish_stopped(
-                    &ctx.pool, job.id, job.version, JobStatus::TimedOut, stats, clock::now_kst()
+                    &ctx.pool, job.id, job.version, JobStatus::TimedOut, stats, clock::now_kst(),
                 )
-                .await,
-                format!("timed_out: {stats:?}")
-            )
-        },
+            })
+            .await,
+            format!("timed_out: {stats:?}"),
+        ),
     };
 
     match saved {
         // job_id는 job span이 붙인다.
         Ok(true) => info!(outcome = %what, "final state saved"),
-        Ok(false) => warn!(outcome = %what, "final state NOT saved, state changed by someone else"),
-        Err(e) => error!(outcome = %what, error = %e, "final save FAILED, left running"),
+        // 8주차: 재시도 중 앞선 시도의 commit이 실제로는 됐을 수도 있다 (응답만 잃음). 그때도 여기로 온다.
+        Ok(false) => warn!(outcome = %what, "final state NOT saved, already finalized (by another path, or by our earlier attempt)"),
+        Err(e) => error!(outcome = %what, error = %e, "final save gave up, result lost, left running"),
+    }
+}
+
+/// 8주차: 최종 저장을 budget 안에서 재시도한다.
+// - Ok(true|false)는 DB가 답한 것이다. 그대로 돌려준다 (재시도하지 않는다).
+// - Err는 DB에 닿지 못했거나 응답을 잃은 것이다. budget이 남았으면 잠깐 쉬고 다시 시도한다.
+// - 재시도해도 안전한 이유: finish_*는 "status IN (running, cancelling) AND version = ?" 조건으로 version+1 한다.
+//   앞 시도가 실제로는 commit됐다면 다음 시도는 조건이 안 맞아 Ok(false) — 두 번 확정되지 않는다 (fencing).
+// TODO(8주차-1): 구현하세요. 지금은 한 번만 시도한다 (7주차와 같음).
+// 1. let deadline = tokio::time::Instant::now() + budget;
+//    let mut delay = Duration::from_millis(200);
+//    let mut n = 1;   // 시도 번호 (로그용)
+//    ※ std::time::Instant가 아니라 tokio::time::Instant. 테스트의 가상 시간(start_paused)이 이것만 움직인다.
+// 2. loop {
+//      match attempt().await {
+//          Ok(saved) => return Ok(saved),
+//          Err(e) => {
+//              - 지금 + delay가 deadline을 넘으면 → return Err(e)   (예산 소진: 마지막 오류를 올린다)
+//              - 아니면 warn!(attempt = n, ?delay, error = %e, "final save failed, retrying")
+//                tokio::time::sleep(delay).await;
+//                delay = (delay * 2).min(Duration::from_secs(2));   // 200ms, 400ms, 800ms, 1.6s, 2s, 2s ...
+//                n += 1;
+//          }
+//      }
+//    }
+// 질문:
+// - 왜 Future 하나(fut)를 받아 여러 번 .await하지 않고, Future를 만드는 클로저(FnMut() -> Fut)를 받나?
+//   (완료된 Future를 다시 poll하면? 쿼리를 다시 보내려면 무엇이 새로 있어야 하나)
+// - Ok(false)는 왜 재시도하지 않나? Err와 무엇이 다른가?
+// - 재시도하는 동안 이 Job은 Manager의 JoinSet에 남아 있다. 실행 자리(N)는? 취소 요청이 오면?
+// - delay를 늘리는 이유는? (DB가 회복 중일 때 N개 Job이 동시에 두드리면)
+async fn save_with_retry<F, Fut>(budget: Duration, mut attempt: F) -> Result<bool, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, sqlx::Error>>,
+{
+    // let _ = budget;
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut delay = Duration::from_millis(200);
+    let mut n = 1;
+
+    loop {
+        match attempt().await {
+            Ok(saved) => return Ok(saved),
+            Err(e) => {
+                if tokio::time::Instant::now() + delay > deadline {
+                    return Err(e);
+                } else {
+                    warn!(attempt = n, ?delay, error = %e, "final save failed, retrying");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));  //-- 200ms, 400ms, 800ms, 1.6s, 2s, ...
+                    n += 1;
+                }
+            }
+        }
     }
 }
 
@@ -561,6 +692,8 @@ async fn analyze_with_checkpoints(
     tokio::pin!(analysis);
 
     let mut tick = tokio::time::interval(ctx.checkpoint_interval);
+    // 8주차: 저장이 늦어 tick을 놓쳐도 몰아서 저장하지 않는다 (실험 C: 3초 멈춘 뒤 tick이 연달아 왔다).
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(Duration::from_millis(job.timeout_ms.into()));
     tokio::pin!(deadline);
 
@@ -569,17 +702,32 @@ async fn analyze_with_checkpoints(
             result = &mut analysis => {
                 return result.into();
             },
+            // TODO(8주차-2): save_progress를 tokio::time::timeout(ctx.checkpoint_timeout, ...)으로 감싼다.
+            // - 실험 C(pause): 이 분기의 .await가 3초(acquire_timeout) 동안 분석을 멈췄다 (file.read total_ms=3007).
+            //   같은 task라서 이 분기가 기다리는 동안 analysis는 poll되지 않는다.
+            // - Ok(Ok(true)) / Ok(Ok(false)) / Ok(Err(e)) → 지금과 같다
+            // - Err(_elapsed) → warn!(?stats, timeout = ?ctx.checkpoint_timeout, "checkpoint timed out, skipped")
+            // 질문:
+            // - timeout으로 drop된 save_progress가 DB에서는 나중에 실행될 수 있나? 그래도 괜찮은 이유는? (덮어쓰기, version)
+            // - checkpoint_timeout이 checkpoint_interval보다 길면?
             _ = tick.tick() => {
                 let stats: Stats = *rx.borrow();
-                match repository::save_progress(&ctx.pool, job.id, job.version, stats, clock::now_kst()).await {
-                    Ok(true) => {},
-                    Ok(false) => {
+                match tokio::time::timeout(
+                    ctx.checkpoint_timeout, 
+                    repository::save_progress(&ctx.pool, job.id, job.version, stats, clock::now_kst())
+                )
+                .await {
+                    Ok(Ok(true)) => {},
+                    Ok(Ok(false)) => {
                         warn!(?stats, "checkpoint NOT saved (state changed)");
                     },
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!(?stats, error = %e, "checkpoint save failed");
                     },
-                }
+                    Err(_elapsed) => {
+                        warn!(?stats, timeout = ?ctx.checkpoint_timeout, "checkpoint timed out, skipped");
+                    }
+                };
             },
             _ = token.cancelled() => {
                 return JobOutcome::Cancelled(*rx.borrow());
@@ -588,5 +736,72 @@ async fn analyze_with_checkpoints(
                 return JobOutcome::TimedOut(*rx.borrow());
             },
         }
+    }
+}
+
+// 8주차-1 테스트. start_paused: 가상 시간이라 sleep이 실제로 기다리지 않는다 (tokio test-util).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn db_down() -> sqlx::Error {
+        sqlx::Error::PoolTimedOut
+    }
+
+    /// 두 번 실패한 뒤 DB가 돌아오면 세 번째 시도에서 저장된다.
+    #[tokio::test(start_paused = true)]
+    async fn retries_until_db_answers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let result = save_with_retry(Duration::from_secs(10), || {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 { Err(db_down()) } else { Ok(true) }
+            }
+        })
+        .await;
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// DB가 "조건이 안 맞아 저장 안 함"(Ok(false))이라고 답하면 다시 시도하지 않는다.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_when_db_says_not_saved() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let result = save_with_retry(Duration::from_secs(10), || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+        })
+        .await;
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// DB가 계속 안 되면 예산 안에서 여러 번 시도하고, 예산을 넘기지 않고 포기한다.
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_within_budget() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let start = tokio::time::Instant::now();
+        let result = save_with_retry(Duration::from_secs(10), || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err(db_down())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(calls.load(Ordering::SeqCst) > 1, "should retry at least once");
+        assert!(start.elapsed() <= Duration::from_secs(10), "must not exceed budget");
     }
 }
