@@ -107,7 +107,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         // 원인은 서버 로그에만 남긴다. 응답에는 code만 나간다.
         if let ApiError::Database(e) = &self {
-            println!("api error: database: {e}");
+            tracing::warn!(error = %e, "api: database error");
         }
         (self.status(), Json(ErrorBody { error: self.code() })).into_response()
     }

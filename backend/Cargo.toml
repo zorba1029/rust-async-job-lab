@@ -12,3 +12,6 @@ tokio-util = "=0.7.18"   # 7주차: CancellationToken (tokio_util::sync)
 chrono = { version = "=0.4.41", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "mysql", "macros", "migrate", "chrono"] }
+tower-http = { version = "=0.6.6", features = ["trace"] }   # 8주차: HTTP 요청마다 span (TraceLayer)
+tracing = "=0.1.44"   # 8주차: 구조화 로그와 span (println! 대체)
+tracing-subscriber = { version = "=0.3.20", features = ["env-filter"] }   # 출력 형식, RUST_LOG 필터

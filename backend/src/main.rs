@@ -6,13 +6,18 @@ mod manager;
 mod model;
 mod probe;
 mod repository;
+mod telemetry;
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tracing::{Instrument, info, info_span};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 8주차: 로그 설정을 가장 먼저 한다. 이보다 앞의 info!는 버려진다 (RUST_LOG, telemetry.rs).
+    telemetry::init();
+
     // DB가 없어도 backend는 시작한다.
     // - connect()는 시작 시점에 연결을 맺어야 성공하므로, MySQL이 멈춘 상태에서 (재)시작하면
     //   main이 Err로 끝나 /health까지 죽었다. compose의 depends_on은 compose가 띄울 때만
@@ -66,18 +71,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .filter(|p| !p.is_empty()),
     };
-    println!(
-        "limits: N(max_running)={} Q(max_queued)={} C(admit_channel)={} P(db_pool)={} acquire_timeout={:?}",
-        manager_config.max_running,
-        manager_config.max_queued,
-        manager_config.admit_channel_capacity,
-        db_max_connections,
-        db_acquire_timeout
+    info!(
+        n_max_running = manager_config.max_running,
+        q_max_queued = manager_config.max_queued,
+        c_admit_channel = manager_config.admit_channel_capacity,
+        p_db_pool = db_max_connections,
+        acquire_timeout = ?db_acquire_timeout,
+        "limits"
     );
     
     let (job_manager, manager_handle) = manager::new(manager_config, pool.clone());
     // JoinHandle을 버리면 task는 detach되어 계속 돈다. Manager는 서버와 수명이 같으므로 괜찮다 (10주차에 종료 연결).
-    tokio::spawn(job_manager.run());
+    // 8주차: Manager 루프의 로그는 manager span 안에서 찍힌다.
+    tokio::spawn(job_manager.run().instrument(info_span!("manager")));
 
     let app = api::router(api::AppState {
         pool,
@@ -88,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let listener = TcpListener::bind("0.0.0.0:3000").await?;
-    println!("Listening on {}", listener.local_addr()?);
+    info!(addr = %listener.local_addr()?, "listening");
     axum::serve(listener, app).await?;
     Ok(())
 }

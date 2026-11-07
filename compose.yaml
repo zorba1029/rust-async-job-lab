@@ -72,6 +72,8 @@ services:
       # 6주차: 실행 중 진행량을 DB에 저장하는 간격
       JOB_CHECKPOINT_INTERVAL_MS: ${JOB_CHECKPOINT_INTERVAL_MS:-1000}
       JOB_TIMEOUT_MS: ${JOB_TIMEOUT_MS:-60000}          # 7주차: Job 실행 예산 (넘으면 timed_out)
+      # 8주차: 로그 필터 (tracing). Probe까지 보려면 info,async_job_lab::probe=debug
+      RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

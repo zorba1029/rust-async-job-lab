@@ -18,6 +18,8 @@ use crate::model::{CancelAccepted, CreateJobRequest, JobAccepted, JobId, JobStat
 use crate::probe::Probe;
 use crate::repository::{self, CancelOutcome, JobRow};
 use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tracing::{Level, debug, info, warn, error};
 
 /// handler들이 공유하는 상태. Router에 한 번 넣으면 요청마다 clone되어 전달된다.
 #[derive(Clone)]
@@ -65,6 +67,14 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(read_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
+        // 8주차: 요청마다 request{method, uri} span을 열고, 응답 때 status·latency를 한 줄 남긴다.
+        //   handler 안의 로그는 이 span 안에서 찍히므로 어느 요청의 로그인지 보인다.
+        //   5xx는 on_failure(기본 ERROR)로도 한 줄 더 남는다.
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
         .with_state(state)
 }
 
@@ -80,7 +90,7 @@ async fn check_db(pool: &MySqlPool) -> Result<(), sqlx::Error> {
 
     Probe::new("ready.query", sqlx::query(&sql).execute(&mut *conn)).await?;
 
-    println!("check finished: {}", label);
+    debug!(%label, "ready: check finished");
     Ok(())
 }
 
@@ -166,7 +176,7 @@ async fn slow(State(pool): State<MySqlPool>) -> StatusCode {
     };
     let connected = Instant::now();
     let connected_ts = connected.duration_since(start).as_micros();
-    println!("slow: connection acquired - connected = {connected_ts}u_secs");
+    info!(connected_us = connected_ts, "slow: connection acquired");
 
     // MySql 서버에서 느린 쿼리를 재현한다.
     let result = Probe::new(
@@ -176,7 +186,7 @@ async fn slow(State(pool): State<MySqlPool>) -> StatusCode {
     .await;
     let finished = Instant::now();
     let finished_ts = finished.duration_since(connected).as_millis();
-    println!("slow: query finished - connected_ts={connected_ts}us, finished={finished_ts}ms");
+    info!(connected_us = connected_ts, finished_ms = finished_ts, "slow: query finished");
 
     match result {
         Ok(_) => StatusCode::OK,
@@ -214,11 +224,7 @@ async fn debug_analyze(
     // 관찰(2-4): 분석 중 file.open/file.read는 매번 Pending → blocking pool이 깨움 → 다른 worker에서
     //   Ready가 되기도 한다. 그래서 BEGIN과 END의 thread가 다를 수 있다.
     // --
-    println!(
-        "debug_analyze() BEGIN - file={} thread={:?}",
-        query.file,
-        std::thread::current().id()
-    );
+    info!(file = %query.file, "debug_analyze: begin");
     // --
     // let input_path = match analyzer::resolve_input_path(&state.input_dir, &query.file) {
     //     Ok(path_buf) => path_buf,
@@ -250,11 +256,7 @@ async fn debug_analyze(
         .await
         .map_err(|e| error_response(&e))?;
 
-    println!(
-        "debug_analyze() END - file={} thread={:?}",
-        query.file,
-        std::thread::current().id()
-    );
+    info!(file = %query.file, "debug_analyze: end");
     Ok(Json(Stats {
         bytes_read: anal_result.bytes_read,
         lines_scanned: anal_result.lines_scanned,
@@ -310,20 +312,12 @@ async fn debug_block(Query(query): Query<BlockQuery>) -> String {
     // 관찰(2-4, worker 2개): 5초 block 2개 도중 /health 4.5초. 2초 block 3개는 2, 2, 4초.
     // CPU 계산이나 동기 라이브러리 호출도 같은 방식으로 worker를 막는다.
     // --------------
-    println!(
-        "debug_block() BEGIN - delay_ms={} thread={:?}",
-        &query.ms,
-        std::thread::current().id()
-    );
+    info!(delay_ms = query.ms, "debug_block: begin");
     std::thread::sleep(Duration::from_millis(query.ms)); //-- 나쁜 예: worker를 막음
 
     //-- [**] async로 시간을 잡아 먹지 않는다. 그러나, 여기 이 예제는 나쁜 예제를 보여주기 위해 아래 코드는 사용하지 않는다.
     // -- tokio::time::sleep(Duration::from_millis(query.ms)).await; //-- 비교: Pending으로 worker를 놓아 줌
-    println!(
-        "debug_block() END - delay_ms={} thread={:?}",
-        query.ms,
-        std::thread::current().id()
-    );
+    info!(delay_ms = query.ms, "debug_block: end");
     format!(
         "debug_block() RETURN - delay_ms={} on thread={:?}",
         query.ms,
@@ -348,10 +342,7 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
     // -----
     let delay_ms = query.ms;
     let handler_thread_id = std::thread::current().id();
-    println!(
-        "debug_blocking_offload() BEGIN - delay={}ms handler_thread_id={:?}",
-        delay_ms, handler_thread_id
-    );
+    info!(delay_ms, ?handler_thread_id, "debug_block_offload: begin");
     let result = tokio::task::spawn_blocking(move || {
         std::thread::sleep(Duration::from_millis(delay_ms));
         std::thread::current().id()
@@ -361,10 +352,7 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
     let handler_thread_id = std::thread::current().id();
     match result {
         Ok(thread_id) => {
-            println!(
-                "debug_blocking_offload() END - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}",
-                delay_ms, handler_thread_id, thread_id
-            );
+            info!(delay_ms, ?handler_thread_id, blocking_thread_id = ?thread_id, "debug_block_offload: end");
             return format!(
                 "debug_blocking_offload() RETURN - delay={}ms handler_thread_id={:?}, blocking_thread_id={:?}",
                 delay_ms, handler_thread_id, thread_id
@@ -402,7 +390,7 @@ async fn create_job(
     let req = match payload {
         Ok(Json(req)) => req,
         Err(rejection) => {
-            println!("create_job: invalid JSON: {rejection}");
+            warn!(%rejection, "create_job: invalid JSON");
             return Err(ApiError::InvalidJson);
         }
     };
@@ -530,7 +518,7 @@ async fn cancel_job(
             return Err(ApiError::JobNotFound)
         },
         Ok(CancelOutcome::Unexpected(status)) => {
-            eprintln!("cancel_job: unexpected status {status} for {id}");
+            error!(%status, job_id = %id, "cancel_job: unexpected status");
             return Err(ApiError::CorruptRow);
         },
         Err(e) => {

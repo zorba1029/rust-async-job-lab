@@ -26,6 +26,7 @@ use tokio::{
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
 use crate::clock;
@@ -134,10 +135,10 @@ impl ManagerHandle {
         match self.tx.try_send(ManagerCommand::Cancel { job_id }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                println!("manager: cancel hint for {} dropped (channel full), tick will pick it up", job_id.to_external());
+                warn!(job_id = %job_id.to_external(), "cancel hint dropped (channel full), tick will pick it up");
             }
             Err(TrySendError::Closed(_)) => {
-                println!("manager: cancel hint for {} not sent, manager is gone", job_id.to_external());
+                error!(job_id = %job_id.to_external(), "cancel hint not sent, manager is gone");
             }
         }
     }
@@ -193,9 +194,12 @@ impl Manager {
     // - 이 루프는 분석을 직접 .await하지 않는다. 그랬다면 그동안 통지·tick·완료를 받지 못한다.
     // - rx.recv()가 None: 모든 ManagerHandle(=AppState)이 사라졌다. 서버가 끝날 때이므로 루프를 끝낸다.
     pub async fn run(mut self) {
-        println!(
-            "manager: started owner={} max_running={} max_queued={} poll_interval={:?}",
-            self.config.owner_id, self.config.max_running, self.config.max_queued, self.config.poll_interval
+        info!(
+            owner = %self.config.owner_id,
+            max_running = self.config.max_running,
+            max_queued = self.config.max_queued,
+            poll_interval = ?self.config.poll_interval,
+            "manager started"
         );
         let mut tick = tokio::time::interval(self.config.poll_interval);
         // 루프가 늦어져 tick을 놓쳐도 몰아서 실행하지 않는다.
@@ -217,7 +221,7 @@ impl Manager {
                             // TODO!("5주차-3: self.admit(req).await → reply.send")
                             let result: Result<JobId, AdmitError> = self.admit(req).await;
                             if let Err(unsent) = reply.send(result) {
-                                eprintln!("manager::run() requester gone before reply: {unsent:?}");
+                                warn!(result = ?unsent, "admit: requester gone before reply");
                             }
                         },
                         Some(ManagerCommand::Cancel { job_id }) => {
@@ -270,7 +274,7 @@ impl Manager {
             .await
             .map_err(|e| AdmitError::Database(e))?;
     
-        println!("admitted job {job_id:?} (queued {}/{})", count + 1, self.config.max_queued);
+        info!(job_id = %job_id.to_external(), queued = count + 1, max_queued = self.config.max_queued, "job admitted");
 
         Ok(job_id)
     }
@@ -285,7 +289,7 @@ impl Manager {
                 Ok(Some(job)) => self.spawn_job(job),
                 Ok(None) => break,  //-- queue empty
                 Err(e) => {
-                    println!("manager: claim failed, retry on next tick: {e}");
+                    warn!(error = %e, "claim failed, retry on next tick");
                     break;
                 }
             }
@@ -309,13 +313,17 @@ impl Manager {
         self.tokens.insert(job_id, token.clone());
         
         // job과 ctx는 move로 task가 소유한다. Manager의 필드를 빌리지 않으므로 'static이다.
-        let handle = self.running.spawn(run_job(job, ctx, token));
+        // 8주차: task 전체를 job{job_id} span으로 감싼다. run_job 안의 모든 로그에 job_id가 붙는다.
+        //   span.enter()의 guard를 .await 너머로 들고 가면 안 된다(다른 task의 로그에 섞인다).
+        //   .instrument(span)은 poll될 때마다 들어갔다 나온다.
+        let span = info_span!("job", job_id = %job_id.to_external());
+        let handle = self.running.spawn(run_job(job, ctx, token).instrument(span));
         self.tasks.insert(handle.id(), (job_id, version));
-        println!(
-            "manager: started {} (running {}/{})",
-            job_id.to_external(),
-            self.running.len(),
-            self.config.max_running
+        info!(
+            job_id = %job_id.to_external(),
+            running = self.running.len(),
+            max_running = self.config.max_running,
+            "job started"
         );
     }
 
@@ -341,7 +349,7 @@ impl Manager {
             }
             Err(join_error) => {
                 let Some((job_id, version)) = self.tasks.remove(&join_error.id()) else {
-                    println!("manager: finished task {:?} is not tracked", join_error.id());
+                    error!(task_id = ?join_error.id(), "finished task is not tracked");
                     return;
                 };
                 self.tokens.remove(&job_id);
@@ -351,15 +359,15 @@ impl Manager {
                     match repository::finish_failed(&self.pool, job_id, version, 
                                 "task_panicked", clock::now_kst()).await {
                         Ok(saved) => {
-                            println!("manager: {} panicked, marked failed (saved={saved})", job_id.to_external());
+                            error!(job_id = %job_id.to_external(), saved, "job panicked, marked failed");
                         }
                         Err(e) => {
-                            println!("manager: {} panicked, could not save: {e}", job_id.to_external());
+                            error!(job_id = %job_id.to_external(), error = %e, "job panicked, could not save");
                         }
                     }
                 } else {
                     // panic이 아닌 JoinError는 abort()로 취소된 경우이다. 지금은 abort()를 쓰지 않는다 (7주차)
-                    println!("manager: {} cancelled", job_id.to_external());
+                    warn!(job_id = %job_id.to_external(), "job task aborted");
                 }
             }
         }
@@ -379,7 +387,7 @@ impl Manager {
     fn cancel_running(&self, job_id: JobId, source: &str) {
         if let Some(token) = self.tokens.get(&job_id) && !token.is_cancelled() {
             token.cancel();
-            println!("manager: cancel {} ({})", job_id.to_external(), source);
+            info!(job_id = %job_id.to_external(), source, "cancel job");
         }
     }
 
@@ -401,7 +409,7 @@ impl Manager {
                 }
             }
             Err(e) => {
-                eprintln!("manager: failed to list cancelling jobs: {e}");
+                warn!(error = %e, "list cancelling jobs failed, retry on next tick");
             }
         }
     }
@@ -494,9 +502,10 @@ async fn run_job(job: ClaimedJob, ctx: JobContext, token: CancellationToken) {
     };
 
     match saved {
-        Ok(true) => println!("job {}: SAVED - {what}", job.id.to_external()),
-        Ok(false) => println!("job {}: NOT saved ({what}), state changed by someone else", job.id.to_external()),
-        Err(e) => println!("job {}: saved FAILED ({what}), left running: {e}", job.id.to_external()),
+        // job_id는 job span이 붙인다.
+        Ok(true) => info!(outcome = %what, "final state saved"),
+        Ok(false) => warn!(outcome = %what, "final state NOT saved, state changed by someone else"),
+        Err(e) => error!(outcome = %what, error = %e, "final save FAILED, left running"),
     }
 }
 
@@ -562,14 +571,13 @@ async fn analyze_with_checkpoints(
             },
             _ = tick.tick() => {
                 let stats: Stats = *rx.borrow();
-                let job_id = job.id;
                 match repository::save_progress(&ctx.pool, job.id, job.version, stats, clock::now_kst()).await {
                     Ok(true) => {},
                     Ok(false) => {
-                        eprintln!("manager::analyze_with_checkpoints() - Ok(false): Job_id: {job_id:?} progress NOT saved (state changed), stats: {stats:?}");
+                        warn!(?stats, "checkpoint NOT saved (state changed)");
                     },
                     Err(e) => {
-                        eprintln!("manager::analyze_with_checkpoints() - Error: {e}, ob_id: {job_id:?}, stats: {stats:?}");
+                        warn!(?stats, error = %e, "checkpoint save failed");
                     },
                 }
             },

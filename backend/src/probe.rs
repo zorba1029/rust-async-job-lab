@@ -48,17 +48,18 @@ impl<F: Future> Future for Probe<F> {
         // poll_call_us: 현재 poll 진입부터 현재까지
         //
         // label, polls, Pending/Ready, 두 시간, thread ID를 출력한다.
-        println!(
-            "label={} polls={} state={} total_ms={}ms poll_call_us={}us thread={:?}",
-            me.label,
-            me.polls,
-            match poll {
+        // 8주차: println! → debug! (관찰용이라 기본 RUST_LOG=info에서는 숨김). thread ID는 로그 형식이 붙인다.
+        //   보려면 RUST_LOG=info,async_job_lab::probe=debug
+        tracing::debug!(
+            label = me.label,
+            polls = me.polls,
+            state = match poll {
                 Poll::Ready(_) => "Ready",
                 Poll::Pending => "Pending",
             },
             total_ms,
             poll_call_us,
-            std::thread::current().id(),
+            "probe"
         );
         // 4. 내부 Future가 반환한 Poll값을 그대로 반환한다.
         poll
