@@ -1,6 +1,6 @@
 # async-job-lab 전체 계획
 
-`docs/Rust_Tokio_Axum_Project_Plan.docx`(계획 버전 2.0)를 **실행 순서** 중심으로 다시 정리한 문서입니다.
+`docs/Rust_Tokio_Axum_Project_Plan.docx`(계획 버전 2.1)를 **실행 순서** 중심으로 다시 정리한 문서입니다.
 이 문서는 전체 일정, 핵심 규칙, 작업 방식, 인프라·배포를 다룹니다.
 **Rust 코드의 단계별 입력·기능·출력은 [`backend/PLAN.md`](backend/PLAN.md)** 에 있습니다.
 
