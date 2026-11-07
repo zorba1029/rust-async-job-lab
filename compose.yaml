@@ -13,6 +13,10 @@ services:
       MYSQL_DATABASE: ${MYSQL_DATABASE:?.env가 없습니다. cp .env.example .env}
       MYSQL_USER: ${MYSQL_USER:?.env가 없습니다. cp .env.example .env}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?.env가 없습니다. cp .env.example .env}
+    # 호스트의 DB 도구(DataGrip 등)용. localhost에만 연다.
+    # 3307: 호스트에 MySQL이 따로 떠 있어도 3306과 겹치지 않게. backend는 계속 mysql:3306으로 접속한다.
+    ports:
+      - "127.0.0.1:3307:3306"
     # DB 파일을 호스트의 프로젝트 루트 아래에 보관해 컨테이너를 지우고 다시 만들어도 남게 한다.
     # 초기화하려면 스택을 내린 뒤 mysql-data/ 디렉터리를 지운다. (git에는 포함하지 않는다)
     volumes:
@@ -67,6 +71,7 @@ services:
       DB_ACQUIRE_TIMEOUT_MS: ${DB_ACQUIRE_TIMEOUT_MS:-3000}  # pool이 비지 않으면 이만큼 기다린 뒤 실패(503)
       # 6주차: 실행 중 진행량을 DB에 저장하는 간격
       JOB_CHECKPOINT_INTERVAL_MS: ${JOB_CHECKPOINT_INTERVAL_MS:-1000}
+      JOB_TIMEOUT_MS: ${JOB_TIMEOUT_MS:-60000}          # 7주차: Job 실행 예산 (넘으면 timed_out)
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

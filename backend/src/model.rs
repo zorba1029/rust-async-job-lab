@@ -75,7 +75,7 @@ impl JobStatus {
 // ---------------------------------------------------------------------------
 
 /// API에 보이는 ID는 "job-42", DB 키는 BIGINT UNSIGNED 42. 내부 키 타입을 API 계약과 분리한다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JobId(pub u64);
 
 impl JobId {

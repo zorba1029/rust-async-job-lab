@@ -13,6 +13,11 @@
 // - 상태의 기준은 DB다. 채널 통지는 "빨리 확인해 봐"라는 힌트일 뿐이라, 통지가 누락돼도
 //   poll_interval마다 DB를 다시 보므로 Queued는 결국 시작된다 (계획서 §3).
 // - Manager는 분석이 끝나기를 기다리느라 루프를 멈추지 않는다. 분석은 Job task가 한다.
+// - 7주차: 실행 중 취소. Manager가 Job마다 CancellationToken을 들고 있다가 취소를 전달한다.
+//     POST /jobs/{id}/cancel ─ request_cancel(DB: running → cancelling) ─ notify_cancel(try_send, 힌트)
+//       └─► Manager: Cancel 명령 → tokens[id].cancel()        (빠른 경로)
+//     Manager tick ─ list_cancelling(DB) → tokens[id].cancel() (통지가 누락돼도 결국 전달)
+//     Job task: select!의 token.cancelled() 분기 → 분석 Future drop → finish_stopped(cancelled)
 
 use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use sqlx::MySqlPool;
@@ -20,10 +25,11 @@ use tokio::{
     sync::{mpsc::self, oneshot, watch}, task::{self, JoinSet},
 };
 use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::CancellationToken;
 
 use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
 use crate::clock;
-use crate::model::JobId;
+use crate::model::{JobId, JobStatus};
 use crate::repository::{self, ClaimedJob};
 
 #[derive(Debug, Clone)]
@@ -70,11 +76,13 @@ pub enum AdmitError {
 
 #[derive(Debug)]
 pub enum ManagerCommand {
-    /// Job 접수 요청. 결과(저장한 JobId 또는 거절 이유)를 reply로 돌려보낸다. (7주차에 실행 중 취소 명령이 추가된다)
+    /// Job 접수 요청. 결과(저장한 JobId 또는 거절 이유)를 reply로 돌려보낸다.
     Admit {
         req: AdmitRequest,
         reply: oneshot::Sender<Result<JobId, AdmitError>>,
     },
+    /// 7주차: 실행 중인 Job을 멈추라는 힌트. DB(cancelling)에 이미 기록된 뒤에 보낸다. 회신은 없다.
+    Cancel { job_id: JobId },
 }
 
 /// handler가 Manager에게 명령을 보내는 손잡이. clone해서 여러 handler가 나눠 쓴다.
@@ -116,6 +124,23 @@ impl ManagerHandle {
         // let job_id = reply_rx.await.unwrap_or(Err(AdmitError::ManagerGone));
         // job_id
     }
+
+    /// 7주차: 실행 중인 Job의 취소를 Manager에게 알린다. 기다리지 않고, 실패해도 요청은 실패가 아니다.
+    // - 취소의 기준은 DB(status = 'cancelling')다. 이 통지는 "빨리 멈춰"라는 힌트일 뿐이라,
+    //   채널이 가득 차서(접수 요청과 같은 채널, 용량 C) 버려져도 Manager tick이 list_cancelling으로 다시 찾는다.
+    //   4주차 notify_queued(try_send)와 같은 구조다.
+    // - 실패를 덮지 않고 로그로 남긴다. 다만 클라이언트에게는 이미 DB에 기록된 취소이므로 202 그대로다.
+    pub fn notify_cancel(&self, job_id: JobId) {
+        match self.tx.try_send(ManagerCommand::Cancel { job_id }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                println!("manager: cancel hint for {} dropped (channel full), tick will pick it up", job_id.to_external());
+            }
+            Err(TrySendError::Closed(_)) => {
+                println!("manager: cancel hint for {} not sent, manager is gone", job_id.to_external());
+            }
+        }
+    }
 }
 
 /// Job task가 실행에 필요한 것. task마다 clone해서 넘긴다 (spawn은 'static을 요구한다).
@@ -136,6 +161,8 @@ pub struct Manager {
     running: JoinSet<()>,
     /// task id → (Job id, Running일 때의 version). panic한 task가 어떤 Job이었는지 알아내는 데 쓴다.
     tasks: HashMap<task::Id, (JobId, u32)>,
+    /// 7주차: 실행 중인 Job id → 그 Job task에 준 토큰. 취소 명령이나 tick에서 cancel()한다.
+    tokens: HashMap<JobId, CancellationToken>,
 }
 
 /// Manager와 handler용 손잡이를 함께 만든다. Manager는 main에서 tokio::spawn(manager.run())한다.
@@ -147,6 +174,7 @@ pub fn new(config: ManagerConfig, pool: MySqlPool) -> (Manager, ManagerHandle) {
         rx,
         running: JoinSet::new(),
         tasks: HashMap::new(),
+        tokens: HashMap::new(),
     };
     (manager, ManagerHandle { tx })
 }
@@ -192,12 +220,18 @@ impl Manager {
                                 eprintln!("manager::run() requester gone before reply: {unsent:?}");
                             }
                         },
+                        Some(ManagerCommand::Cancel { job_id }) => {
+                            self.cancel_running(job_id, "command");
+                        },
                         None => {
                             break;
                         }
                     }
                 },
-                _ = tick.tick() => { },
+                _ = tick.tick() => {
+                    // 7주차: 통지가 누락됐을 때를 대비해 DB의 취소 요청을 다시 읽는다.
+                    self.recheck_cancelling().await;
+                },
                 Some(result) = self.running.join_next_with_id(), if !self.running.is_empty() => {
                     self.on_task_done(result).await;
                 },
@@ -268,8 +302,14 @@ impl Manager {
             debug_panic_pattern: self.config.debug_panic_pattern.clone(),
         };
         let (job_id, version) = (job.id, job.version);
+        // TODO(7주차-2): 토큰을 self.tokens에 등록한다 (job_id → token). task에는 clone을 준다.
+        //   질문: CancellationToken을 clone하면 별개의 토큰이 생기나, 같은 토큰을 가리키나?
+        //   (Arc처럼 공유 상태를 가리킨다. 한쪽에서 cancel()하면 모든 clone의 cancelled()가 깨어난다)
+        let token = CancellationToken::new();
+        self.tokens.insert(job_id, token.clone());
+        
         // job과 ctx는 move로 task가 소유한다. Manager의 필드를 빌리지 않으므로 'static이다.
-        let handle = self.running.spawn(run_job(job, ctx));
+        let handle = self.running.spawn(run_job(job, ctx, token));
         self.tasks.insert(handle.id(), (job_id, version));
         println!(
             "manager: started {} (running {}/{})",
@@ -288,17 +328,24 @@ impl Manager {
     //   대조: Manager 자체가 panic했을 때(구현 전 todo!)는 JoinHandle을 버려서 아무도 몰랐고 Job이 queued로 남았다.
     // - 못 찾은 task는 가짜 값(JobId(0))으로 진행하지 않고 바로 끝낸다.
     // - finish_failed가 Ok(false): 그사이 다른 경로가 상태를 바꿨다 (6주차 취소부터 생길 수 있다).
+    // TODO(7주차-2): 정상 종료든 panic이든 self.tokens에서도 그 Job을 지운다.
+    //   지우지 않으면? (끝난 Job의 토큰이 쌓인다. 같은 id가 다시 실행될 일은 없지만 메모리가 샌다)
+    //   정상 종료 분기는 지금 tasks.remove의 결과를 버린다. job_id를 얻으려면?
     async fn on_task_done(&mut self, result: Result<(task::Id, ()), task::JoinError>) {
         match result {
             Ok((task_id, ())) => {
                 // 정상 종료
-                self.tasks.remove(&task_id);
+                if let Some((job_id, _)) = self.tasks.remove(&task_id) {
+                    self.tokens.remove(&job_id);
+                }
             }
             Err(join_error) => {
                 let Some((job_id, version)) = self.tasks.remove(&join_error.id()) else {
                     println!("manager: finished task {:?} is not tracked", join_error.id());
-                    return;    
+                    return;
                 };
+                self.tokens.remove(&job_id);
+
                 if join_error.is_panic() {
                     // Job task가 정리하기 전에 죽었다. Manager가 대신 정리한다.
                     match repository::finish_failed(&self.pool, job_id, version, 
@@ -319,6 +366,69 @@ impl Manager {
     }
 }
 
+impl Manager {
+    /// 7주차: 실행 중인 Job의 토큰을 취소한다. source는 로그용 ("command" | "tick").
+    // TODO(7주차-2): 구현하세요.
+    // - self.tokens에서 job_id를 찾아 cancel()한다. 이미 취소된 토큰이면(is_cancelled) 로그 없이 넘어간다.
+    //   처음 취소할 때만 "manager: cancel job-N (source)" 로그.
+    // - 없으면? (이미 끝났거나, 이 인스턴스가 실행하지 않는 Job, 또는 아직 claim 전) → 무시. 왜 오류가 아닌가?
+    // 질문:
+    // - cancel()은 Job task를 즉시 멈추나? (아니다. 토큰에 표시하고 cancelled()를 기다리는 쪽을 깨울 뿐.
+    //   Job task가 다음에 poll될 때 select!가 그 분기를 고른다 — 협력적 취소)
+    // - JoinSet의 abort()와 무엇이 다른가? abort하면 Job task는 finish_stopped를 부를 기회가 있나?
+    fn cancel_running(&self, job_id: JobId, source: &str) {
+        if let Some(token) = self.tokens.get(&job_id) && !token.is_cancelled() {
+            token.cancel();
+            println!("manager: cancel {} ({})", job_id.to_external(), source);
+        }
+    }
+
+    /// 7주차: DB에서 cancelling인 Job을 읽어 토큰을 취소한다 (통지 누락 대비).
+    // TODO(7주차-2): 구현하세요.
+    // - repository::list_cancelling(&self.pool, &self.config.owner_id).await
+    //   Ok(ids) → 각각 self.cancel_running(id, "tick") / Err(e) → 로그, 다음 tick에 다시
+    // - 실행 중인 Job이 없으면(self.tokens가 비었으면) DB를 읽지 않아도 된다. 왜?
+    // 질문:
+    // - 이 tick은 poll_interval(1초)마다 온다. 통지가 누락됐을 때 멈추기까지 최악의 지연은?
+    async fn recheck_cancelling(&mut self) {
+        if self.tokens.is_empty() {
+            return;
+        }
+        match repository::list_cancelling(&self.pool, &self.config.owner_id).await {
+            Ok(ids) => {
+                for job_id in ids {
+                    self.cancel_running(job_id, "tick");
+                }
+            }
+            Err(e) => {
+                eprintln!("manager: failed to list cancelling jobs: {e}");
+            }
+        }
+    }
+}
+
+/// Job 하나가 어떻게 끝났나. run_job이 이것을 보고 최종 상태를 저장한다 (7주차).
+#[derive(Debug)]
+enum JobOutcome {
+    /// 끝까지 분석했다 → finish_succeeded
+    Succeeded(Stats),
+    /// 파일 오류 등 → finish_failed(error_code)
+    Failed(AnalyzeFileError),
+    /// 토큰이 취소돼 멈췄다. 멈추기 직전 마지막 진행량 → finish_stopped(cancelled)
+    Cancelled(Stats),
+    /// 실행 예산(timeout_ms)을 넘겨 멈췄다. 마지막 진행량 → finish_stopped(timed_out)
+    TimedOut(Stats),
+}
+
+/// 분석 Future의 결과(`Result`)를 JobOutcome으로. select!의 분석 완료 분기에서 `result.into()`로 쓴다.
+impl From<Result<Stats, AnalyzeFileError>> for JobOutcome {
+    fn from(result: Result<Stats, AnalyzeFileError>) -> Self {
+        match result {
+            Ok(stats) => JobOutcome::Succeeded(stats),
+            Err(e) => JobOutcome::Failed(e),
+        }
+    }
+}
 
 /// Job 하나를 실행하고 최종 상태를 저장한다. JoinSet 안에서 별도 task로 돈다.
 // - 인자를 빌리지 않고 소유한다(ClaimedJob, JobContext). spawn된 task는 Manager보다 오래 살 수 있으므로
@@ -330,28 +440,57 @@ impl Manager {
 // - 경로는 실행할 때 확정한다. 접수 때 있던 파일이 지금은 없을 수 있다 → failed(input_missing) (실험 C).
 // - 저장 결과를 버리지 않는다(let _ = 금지). 저장이 실패하면 Job은 running으로 남으므로 로그가 유일한 흔적이다
 //   (9주차 재시작 복구가 정리한다). what에 무엇을 저장하려 했는지 함께 담아 실패 Job이 성공처럼 찍히지 않게 한다.
-async fn run_job(job: ClaimedJob, ctx: JobContext) {
+// - 7주차: token은 Manager가 같은 토큰의 clone을 들고 있다. 취소는 Manager가, 확인과 정리는 이 task가 한다.
+async fn run_job(job: ClaimedJob, ctx: JobContext, token: CancellationToken) {
     if ctx.debug_panic_pattern.as_deref() == Some(job.contains.as_str()) {
         panic!("debug panic for {}", job.id.to_external());
     }
 
     let outcome = match analyzer::resolve_input_path(&ctx.input_dir, &job.input_key) {
-        Ok(path) => analyze_with_checkpoints(&path, &job, &ctx).await,
-        Err(e) => Err(e),
+        Ok(path) => analyze_with_checkpoints(&path, &job, &ctx, &token).await,
+        Err(e) => JobOutcome::Failed(e),
     };
 
+    // TODO(7주차-3, 뒷부분): Cancelled / TimedOut 분기를 구현한다.
+    // - repository::finish_stopped(&ctx.pool, job.id, job.version, JobStatus::Cancelled 또는 TimedOut, stats, now)
+    // - what: "cancelled: {stats:?}" / "timed_out: {stats:?}" (아래 로그에 그대로 쓰인다)
+    // - Ok(false)면? 다른 경로가 먼저 확정했다. 어떤 경로가 있나? (cancelling 중 succeeded? 9주차 복구?)
     let (saved, what) = match outcome {
-        Ok(stats) => (
-            repository::finish_succeeded(&ctx.pool, &job, stats, clock::now_kst()).await,
-            format!("succeeded: {stats:?}"),
-        ),
-        Err(e) => (
-            repository::finish_failed(
-                &ctx.pool, job.id, job.version, e.code(), clock::now_kst()
+        JobOutcome::Succeeded(stats) => {
+            (
+                repository::finish_succeeded(&ctx.pool, &job, stats, clock::now_kst()).await,
+                format!("succeeded: {stats:?}"),
             )
-            .await,
-            format!("failed: {}", e.code()),
-        )
+        },
+        JobOutcome::Failed(e) => {
+            (
+                repository::finish_failed(
+                    &ctx.pool, job.id, job.version, e.code(), clock::now_kst()
+                )
+                .await,
+                format!("failed: {}", e.code()),
+            )
+        },
+        JobOutcome::Cancelled(stats) => {
+            // todo!("7주차-3: finish_stopped(Cancelled)")
+            (
+                repository::finish_stopped(
+                    &ctx.pool, job.id, job.version, JobStatus::Cancelled, stats, clock::now_kst()
+                )
+                .await,
+                format!("cancelled: {stats:?}"),
+            )
+        },
+        JobOutcome::TimedOut(stats) => {
+            // todo!("7주차-3: finish_stopped(TimedOut)")
+            (
+                repository::finish_stopped(
+                    &ctx.pool, job.id, job.version, JobStatus::TimedOut, stats, clock::now_kst()
+                )
+                .await,
+                format!("timed_out: {stats:?}")
+            )
+        },
     };
 
     match saved {
@@ -383,28 +522,48 @@ async fn run_job(job: ClaimedJob, ctx: JobContext) {
 // - interval의 첫 tick은 언제 오나? 시작 직후 0 진행량을 저장하는 것이 필요한가?
 // - 값이 바뀌지 않았으면(rx.has_changed()) 저장을 건너뛸까? N개 Job × 초당 1회가 P에 주는 부담 (5주차)
 // - *rx.borrow()로 값을 복사해 두고 .await한다. borrow()가 돌려주는 Ref를 .await 너머로 들고 있으면? (Send, lock)
+// 7주차: 멈추는 길 두 개를 select!에 더한다. 반환형이 JobOutcome으로 바뀌었다.
+// TODO(7주차-3): 구현하세요.
+// 1. timeout: loop 전에
+//      let deadline = tokio::time::sleep(Duration::from_millis(job.timeout_ms.into()));
+//      tokio::pin!(deadline);
+// 2. select!에 분기 두 개 추가:
+//      _ = token.cancelled() => return JobOutcome::Cancelled(*rx.borrow()),
+//      _ = &mut deadline     => return JobOutcome::TimedOut(*rx.borrow()),
+//    (return하면 이 함수가 끝나며 pin된 analysis가 drop된다 — 그것이 "분석을 멈춘다"의 실체다)
+// 질문:
+// - deadline을 loop 안에서 매번 sleep(...)으로 만들면? (analysis를 매번 만들면 안 되는 것과 같은 이유)
+// - analysis가 drop되면 진행 중이던 file.read(spawn_blocking)는 어떻게 되나? 파일 핸들은?
+//   (Future는 다음 .await 지점에서만 멈춘다. blocking pool에 넘어간 read 한 번은 끝까지 돈다)
+// - 분석 완료와 취소가 같은 순간 준비되면 select!는 무엇을 고르나? (무작위. biased;를 쓰면?) 어느 쪽이든 틀리지 않은 이유는?
+// - token.cancelled()는 cancel-safe한가? 매 반복 새로 만들어도 되나? (deadline과 무엇이 다른가)
+// - timeout은 어디서부터 재나? 접수 시각? claim 시각? 이 함수 시작? (대기 시간이 예산에 들어가야 하나)
 async fn analyze_with_checkpoints(
     path: &Path,
     job: &ClaimedJob,
     ctx: &JobContext,
-) -> Result<Stats, AnalyzeFileError> {
+    token: &CancellationToken,
+) -> JobOutcome {
+    // let _ = token;
     let (tx, rx) = watch::channel(Stats::default());
     let analysis = analyzer::analyze_file(
             path, &job.contains, ctx.analyze_options, Some(&tx)
         );
-    
     tokio::pin!(analysis);
+
     let mut tick = tokio::time::interval(ctx.checkpoint_interval);
+    let deadline = tokio::time::sleep(Duration::from_millis(job.timeout_ms.into()));
+    tokio::pin!(deadline);
 
     loop {
         tokio::select! {
-            result = &mut analysis => return result,
+            result = &mut analysis => {
+                return result.into();
+            },
             _ = tick.tick() => {
-                let stats = *rx.borrow();
+                let stats: Stats = *rx.borrow();
                 let job_id = job.id;
-                match repository::save_progress(
-                    &ctx.pool, job.id, job.version, stats, clock::now_kst()
-                ).await {
+                match repository::save_progress(&ctx.pool, job.id, job.version, stats, clock::now_kst()).await {
                     Ok(true) => {},
                     Ok(false) => {
                         eprintln!("manager::analyze_with_checkpoints() - Ok(false): Job_id: {job_id:?} progress NOT saved (state changed), stats: {stats:?}");
@@ -413,7 +572,13 @@ async fn analyze_with_checkpoints(
                         eprintln!("manager::analyze_with_checkpoints() - Error: {e}, ob_id: {job_id:?}, stats: {stats:?}");
                     },
                 }
-            }
+            },
+            _ = token.cancelled() => {
+                return JobOutcome::Cancelled(*rx.borrow());
+            },
+            _ = &mut deadline => {
+                return JobOutcome::TimedOut(*rx.borrow());
+            },
         }
     }
 }

@@ -5,7 +5,7 @@
 **Rust 코드의 단계별 입력·기능·출력은 [`backend/PLAN.md`](backend/PLAN.md)** 에 있습니다.
 
 - 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
-- 진행 상황 기준일: 2026-11-02. 날짜는 계획서의 주말 일정이며 실제 진행에 맞춰 조정합니다.
+- 진행 상황 기준일: 2026-11-07. 날짜는 계획서의 주말 일정이며 실제 진행에 맞춰 조정합니다.
 
 ---
 
@@ -24,7 +24,7 @@
 | | | **중간 점검** | 접수 → 실행 → 조회 경로 확보 | |
 | 5 | 11/6~7 | 한도 | 실행 N · 대기 Q · pool P 분리, 포화 시 503 | ✅ |
 | 6 | 11/13~14 | 진행량·대기 취소 | checkpoint, `POST /jobs/{id}/cancel` | ✅ |
-| 7 | 11/20~21 | 실행 중 취소·timeout | `CancellationToken`, cancelled/timed_out | ⬜ |
+| 7 | 11/20~21 | 실행 중 취소·timeout | `CancellationToken`, cancelled/timed_out | ✅ |
 | 8 | 11/27~28 | DB 장애 | 연결 끊김, pool 소진, rollback, 결과 불명확 | ⬜ |
 | | | **중간 검증** | API · 실행 · DB 기록 · 취소 연결 | |
 | 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ⬜ |
@@ -32,7 +32,7 @@
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 7주차 실행 중 취소와 timeout (`CancellationToken`) → [`backend/PLAN.md`](backend/PLAN.md) 7주차 · 주간 기록: [`notes/`](notes/)
+**다음 시작점:** 8주차 DB 장애 처리 (연결 끊김, pool 소진, rollback, 결과 불명확) → [`backend/PLAN.md`](backend/PLAN.md) 8주차 · 주간 기록: [`notes/`](notes/)
 
 ---
 

@@ -83,6 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         input_dir,
         manager: manager_handle,
+        // 7주차: 실행 예산. 실험에서는 짧게 (예: 3000) 해서 timed_out을 본다.
+        job_timeout_ms: env_or("JOB_TIMEOUT_MS", model::DEFAULT_JOB_TIMEOUT_MS)?,
     });
 
     let listener = TcpListener::bind("0.0.0.0:3000").await?;

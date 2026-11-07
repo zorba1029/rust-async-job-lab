@@ -17,10 +17,7 @@ use crate::manager::ManagerHandle;
 use crate::model::{CancelAccepted, CreateJobRequest, JobAccepted, JobId, JobStatus, JobView};
 use crate::probe::Probe;
 use crate::repository::{self, CancelOutcome, JobRow};
-use crate::{
-    analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats},
-    model::DEFAULT_JOB_TIMEOUT_MS,
-};
+use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
 
 /// handler들이 공유하는 상태. Router에 한 번 넣으면 요청마다 clone되어 전달된다.
 #[derive(Clone)]
@@ -30,6 +27,18 @@ pub struct AppState {
     pub input_dir: PathBuf,
     /// Job Manager에게 통지를 보내는 손잡이 (4주차)
     pub manager: ManagerHandle,
+    /// 7주차: 새 Job의 실행 예산 (JOB_TIMEOUT_MS, 기본 DEFAULT_JOB_TIMEOUT_MS)
+    pub job_timeout_ms: u32,
+}
+
+/// 7주차: create_job이 AppState 전체 대신 실행 예산만 꺼내 쓰도록 하는 newtype.
+#[derive(Clone, Copy)]
+pub struct JobTimeout(pub u32);
+
+impl FromRef<AppState> for JobTimeout {
+    fn from_ref(state: &AppState) -> Self {
+        JobTimeout(state.job_timeout_ms)
+    }
 }
 
 // 기존 handler는 State<MySqlPool>을 그대로 쓸 수 있다. axum이 AppState에서 pool만 꺼내 준다.
@@ -379,6 +388,7 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
 async fn create_job(
     // State(pool): State<MySqlPool>,
     State(manager): State<ManagerHandle>,
+    State(JobTimeout(timeout_ms)): State<JobTimeout>,
     // Json<T>를 바로 받으면 본문이 잘못됐을 때 axum이 text/plain으로 거절한다.
     // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
     payload: Result<Json<CreateJobRequest>, JsonRejection>,
@@ -413,7 +423,7 @@ async fn create_job(
     let admit_req = AdmitRequest {
         input_key: req.file,
         contains: req.contains,
-        timeout_ms: DEFAULT_JOB_TIMEOUT_MS,
+        timeout_ms, // 7주차: JOB_TIMEOUT_MS (기본 DEFAULT_JOB_TIMEOUT_MS)
     };
     let ret_job: JobId = manager.admit(admit_req).await?;
 
@@ -471,11 +481,20 @@ async fn read_job(
 // - 실행 중인 Job에 202를 주지만 Job은 계속 돈다. 202가 약속하는 것은 무엇이고, 약속하지 않는 것은 무엇인가?
 //   (5주차 POST /jobs의 202와 비교)
 // - 이미 cancelled인 Job에 다시 요청하면 202인 이유는? (멱등: 응답을 잃은 클라이언트의 재시도)
+// TODO(7주차-4): 실행 중 취소를 Manager에게 알린다.
+// - Requested → manager.notify_cancel(job_id) 뒤 202 { status: cancelling, cancel_requested: true }
+//   (request_cancel 2단계가 이제 running → cancelling이다. 응답의 status도 DB와 맞춘다)
+// - Cancelled(대기 중 확정)에도 알려야 하나? (Manager가 들고 있는 토큰이 있나?)
+// 질문:
+// - DB 기록(request_cancel) 전에 notify_cancel을 보내면? Manager가 먼저 토큰을 취소하고 Job task가
+//   finish_stopped를 부르는데, 그때 DB의 status는? (running이어도 WHERE가 맞으니 cancelled로 확정된다.
+//   그래도 "DB 먼저, 통지는 나중"을 지키는 이유는? 통지가 유실되면 무엇이 남나)
+// - notify_cancel이 실패(채널 가득)해도 202인 이유는?
 async fn cancel_job(
     State(pool): State<MySqlPool>,
+    State(manager): State<ManagerHandle>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<CancelAccepted>), ApiError> {
-    // let _ = (&pool, &id);
     // todo!("6주차-4: request_cancel → CancelOutcome별 202/404/409")
     // let job_id = match JobId::parse_external(&id) {
     //     Some(job_id) => job_id,
@@ -484,17 +503,25 @@ async fn cancel_job(
     let Some(job_id) = JobId::parse_external(&id) else {
         return Err(ApiError::InvalidJobId);
     };
-
+    
+    // let _ = &manager; 
+    // TODO(7주차-4): Requested일 때 manager.notify_cancel(job_id)
     match request_cancel(&pool, job_id, clock::now_kst()).await {
         Ok(CancelOutcome::Cancelled) | Ok(CancelOutcome::AlreadyCancelled) => {
-            return Ok((StatusCode::ACCEPTED, Json(CancelAccepted { 
-                job_id: id, status: JobStatus::Cancelled, cancel_requested: true 
-            })))
+            return Ok((
+                StatusCode::ACCEPTED, 
+                Json(CancelAccepted { 
+                    job_id: id, status: JobStatus::Cancelled, cancel_requested: true 
+                })))
         },
         Ok(CancelOutcome::Requested) => {
-            return Ok((StatusCode::ACCEPTED, Json(CancelAccepted { 
-                job_id: id, status: JobStatus::Running, cancel_requested: true 
-            })))
+            manager.notify_cancel(job_id);
+            return Ok((
+                StatusCode::ACCEPTED, 
+                Json(CancelAccepted { 
+                    // job_id: id, status: JobStatus::Running, cancel_requested: true 
+                    job_id: id, status: JobStatus::Cancelling, cancel_requested: true 
+                })))
         },
         Ok(CancelOutcome::AlreadyFinished(_)) => {
             return Err(ApiError::JobAlreadyFinished)

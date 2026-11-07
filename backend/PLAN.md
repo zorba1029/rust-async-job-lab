@@ -4,7 +4,7 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 전체 일정, 핵심 규칙, 인프라·배포, 작업 방식은 루트의 [`PLAN.md`](../PLAN.md)에 있습니다.
 
 - 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
-- 진행 상황 기준일: 2026-11-02
+- 진행 상황 기준일: 2026-11-07
 - 경로는 `backend/` 기준입니다 (`src/analyzer.rs` = `backend/src/analyzer.rs`).
 
 ---
@@ -21,9 +21,9 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001, 0002 |
 | `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
-| `src/repository.rs` | SQL 접근 | ✅ 6주차 |
+| `src/repository.rs` | SQL 접근 | ✅ 7주차 |
 | `src/error.rs` | 서비스 오류 → HTTP 응답 | ✅ |
-| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint | ✅ 6주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint, 취소 토큰·timeout | ✅ 7주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
 ## Job 상태 전이
@@ -387,7 +387,7 @@ POST /jobs/{id}/cancel ─ request_cancel (Manager를 거치지 않고 DB 조건
 
 ---
 
-## 7주차 — 실행 중 취소와 timeout ⬜ ← 다음
+## 7주차 — 실행 중 취소와 timeout ✅
 
 | | 내용 |
 |---|---|
@@ -395,9 +395,49 @@ POST /jobs/{id}/cancel ─ request_cancel (Manager를 거치지 않고 DB 조건
 | **기능** | 분석 루프가 청크 사이에서 토큰 확인 → 중단 → 종료 확인 후 상태 확정 |
 | **출력** | `cancelling` → `cancelled`, 또는 `timed_out` |
 
-- [ ] 메모리 통지가 누락돼도 Manager가 DB의 취소 의도를 주기적으로 다시 읽음
-- [ ] 완료·취소·timeout 경합에서 최종 상태가 뒤집히지 않음
-- [ ] `select!`에서 Future를 유지할지 drop할지와 그 이유
+**설계 (2026-11-02 결정)**
+
+```
+POST /jobs/{id}/cancel ─ request_cancel
+   queued  → cancelled (6주차 그대로)
+   running → cancelling (cancel_requested, version 그대로) ─ notify_cancel(try_send, 힌트) → 202 cancelling
+                                                               │
+Manager ─ Cancel 명령 ─────────────────────────────────────────┘─► tokens[id].cancel()   (빠른 경로)
+        └ tick: list_cancelling(owner_id) ──────────────────────► tokens[id].cancel()   (통지 누락 대비)
+
+run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
+            loop select!
+              ├─ &mut analysis     → Succeeded / Failed
+              ├─ token.cancelled() → Cancelled(마지막 진행량)  ┐ return → analysis drop = 분석 중단
+              ├─ &mut deadline     → TimedOut(마지막 진행량)   ┘ (sleep(timeout_ms), pin)
+              └─ tick              → save_progress
+          finish_succeeded / finish_failed / finish_stopped(cancelled|timed_out)
+          모두 WHERE status IN ('running','cancelling') AND version = ?  → 먼저 확정한 쪽이 이긴다
+```
+
+준비됨(Claude): `tokio-util 0.7.18`(CancellationToken), `ClaimedJob.timeout_ms`(claim에서 읽음), `JOB_TIMEOUT_MS`(main.rs → `AppState.job_timeout_ms` → `JobTimeout` → create_job, compose, .env.example), `ManagerCommand::Cancel`, `ManagerHandle::notify_cancel`, `Manager.tokens`, `JobOutcome` + `From<Result<…>>`, `run_job`/`analyze_with_checkpoints`의 token 인자, 뼈대 `finish_stopped`, `list_cancelling`, `cancel_running`, `recheck_cancelling`.
+
+구현 (TODO 번호 순서):
+- [x] 7주차-0 repository: `request_cancel` 2단계 running → cancelling, `finish_succeeded`/`finish_failed`/`save_progress`가 cancelling도 허용
+- [x] 7주차-1 repository: `finish_stopped`, `list_cancelling`
+- [x] 7주차-2 manager: 토큰 수명 (`spawn_job` 등록, `cancel_running`, `recheck_cancelling`, `on_task_done`에서 제거)
+- [x] 7주차-3 manager: `analyze_with_checkpoints`에 cancelled·deadline 분기(deadline은 loop 밖에서 pin), `run_job`의 Cancelled/TimedOut 저장
+- [x] 7주차-4 api: `cancel_job`이 Requested에 `notify_cancel` + 202 `cancelling`
+- [x] 실험: 실행 중 취소 → 1청크 안에 cancelled(진행량은 멈춘 지점), `JOB_TIMEOUT_MS=3000` → timed_out, 완료 직전 취소 경합, 통지 누락(tick 경로) 확인
+
+- [x] 메모리 통지가 누락돼도 Manager가 DB의 취소 의도를 주기적으로 다시 읽음 (7주차-4 전 실험 = tick 경로만으로 멈춤)
+- [x] 완료·취소·timeout 경합에서 최종 상태가 뒤집히지 않음
+- [x] `select!`에서 Future를 유지할지 drop할지와 그 이유 (analysis·deadline은 pin해서 유지, return하면 drop = 중단)
+
+**실험 결과** (청크 50B, 지연 500ms, 간격 1000ms · 상세: [`notes/week-07.md`](../notes/week-07.md))
+
+| 관찰 | 결과 |
+|---|---|
+| 실행 중 취소 (tick 경로) | 202 `running` → `cancel (tick)` → cancelled 300B, 그 뒤 `file.read` 없음 |
+| 실행 중 취소 (명령 경로) | 202 `cancelling` → `cancel (command)` → 4ms 뒤 cancelled 300B |
+| 최종 진행량 | 마지막 checkpoint(200B)가 아니라 `rx` 최신값(300B) |
+| timeout 3000ms | 3.01초에 timed_out 300B, `cancel_requested=0`, Manager 로그 없음 |
+| 완료 직전 취소 (`sleep 8.2`) | 7주차-4 전 succeeded 824B / 후 cancelled 824B (EOF read 전에 취소가 이김) |
 
 **완료 기준:** 취소 요청, 실제 중단, 최종 commit을 구분해서 설명합니다.
 
@@ -463,7 +503,8 @@ POST /jobs/{id}/cancel ─ request_cancel (Manager를 거치지 않고 DB 조건
 | `max_connections(1)`은 포화 실험용 값. 환경 변수로 빼기 | 5주차 |
 | `LineAnalyzer::stats()`의 `#[allow(dead_code)]` — 진행량 checkpoint에서 쓰면 제거 (파일 전체 허용은 2-4에서 제거함) | 6주차에서 처리 |
 | `rows_affected` 판정은 sqlx-mysql의 `CLIENT_FOUND_ROWS`(matched rows)에 기댐. 드라이버·버전을 바꾸면 재확인 | 의존성 올릴 때 |
-| `save_progress`가 false/오류면 로그만 남기고 분석 계속 → 상태가 바뀌었으면 멈출지 | 7주차 |
+| `save_progress`가 false/오류면 로그만 남기고 분석 계속 → 상태가 바뀌었으면 멈출지 (토큰으로 스스로 멈추기) | 9주차 복구 |
+| timeout은 분석 시작부터 잼 (queued 대기 시간은 예산 밖). 접수 시각 기준 예산이 필요한지 | 필요할 때 |
 | 첫 `tick()`이 즉시 완료돼 시작 직후 0을 저장 → `interval_at`으로 미룰지 | 필요할 때 |
 | 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
 | handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |

@@ -130,6 +130,8 @@ pub struct ClaimedJob {
     pub contains: String,
     /// Running으로 바꾼 뒤의 version. 최종 저장의 WHERE 조건에 쓴다.
     pub version: u32,
+    /// 실행 예산 (접수 때 정한 값). 7주차: Job task가 이 시간이 지나면 멈추고 timed_out으로 확정한다.
+    pub timeout_ms: u32,
 }
 
 /// 가장 오래된 Queued 하나를 Running으로 바꾼다. 없거나 경합에서 졌으면 Ok(None).
@@ -143,8 +145,8 @@ pub async fn claim_next_queued(
     owner_id: &str,
     now: NaiveDateTime,
 ) -> Result<Option<ClaimedJob>, sqlx::Error> {
-    let job_row = sqlx::query_as::<_, (u64, String, String, u32)>(
-        "SELECT id, input_key, contains, version 
+    let job_row = sqlx::query_as::<_, (u64, String, String, u32, u32)>(
+        "SELECT id, input_key, contains, version, timeout_ms 
              FROM jobs 
              WHERE status = 'queued' 
              ORDER BY created_at, id 
@@ -161,7 +163,9 @@ pub async fn claim_next_queued(
     let update_ret = sqlx::query(
         "UPDATE jobs 
              SET status = 'running', version = version + 1, started_at = ?, owner_id = ?, updated_at = ?
-             WHERE id = ? AND status = 'queued' AND version = ?"
+             WHERE id = ? 
+                AND status = 'queued' 
+                AND version = ?"
         )
         .bind(now)
         .bind(owner_id)
@@ -180,12 +184,15 @@ pub async fn claim_next_queued(
         input_key: job_tuple.1,
         contains: job_tuple.2,
         version: job_tuple.3 + 1,
+        timeout_ms: job_tuple.4,
     });
 
     Ok(claim_job)
 }
 
 /// 분석 결과를 확정한다: running → succeeded와 job_results INSERT를 한 transaction으로.
+// TODO(7주차-0): WHERE의 status = 'running'을 status IN ('running', 'cancelling')으로 바꾼다.
+//   취소 요청(cancelling)을 받았어도 분석이 먼저 끝났으면 succeeded가 이긴다 ("먼저 확정된 결과가 남는다").
 /// Ok(false)면 이미 다른 경로가 상태를 바꿔서 아무것도 쓰지 않은 것이다.
 // - UPDATE와 INSERT가 한 transaction이라 "succeeded"와 "결과 행"은 함께 생기거나 함께 없다.
 //   두 쿼리 모두 execute(&mut *tx)여야 한다. execute(pool)이면 다른 연결에서 따로 commit되고,
@@ -200,21 +207,38 @@ pub async fn finish_succeeded(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // let update_ret = sqlx::query(
+    //     "UPDATE jobs 
+    //          SET status = 'succeeded', version = version + 1, finished_at = ?, updated_at = ?,
+    //              bytes_read = ?, lines_scanned = ?, matching_lines = ? 
+    //          WHERE id = ? AND status = 'running' AND version = ?",
+    //     )
+    //     .bind(now)
+    //     .bind(now)
+    //     .bind(stats.bytes_read)
+    //     .bind(stats.lines_scanned)
+    //     .bind(stats.matching_lines)
+    //     .bind(job.id.0)
+    //     .bind(job.version)
+    //     .execute(&mut *tx)
+    //     .await?;
     let update_ret = sqlx::query(
         "UPDATE jobs 
              SET status = 'succeeded', version = version + 1, finished_at = ?, updated_at = ?,
                  bytes_read = ?, lines_scanned = ?, matching_lines = ? 
-             WHERE id = ? AND status = 'running' AND version = ?",
-    )
-    .bind(now)
-    .bind(now)
-    .bind(stats.bytes_read)
-    .bind(stats.lines_scanned)
-    .bind(stats.matching_lines)
-    .bind(job.id.0)
-    .bind(job.version)
-    .execute(&mut *tx)
-    .await?;
+             WHERE id = ? 
+                AND status IN ('running', 'cancelling') 
+                AND version = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(stats.bytes_read)
+        .bind(stats.lines_scanned)
+        .bind(stats.matching_lines)
+        .bind(job.id.0)
+        .bind(job.version)
+        .execute(&mut *tx)
+        .await?;
 
     if update_ret.rows_affected() == 0 {
         return Ok(false);
@@ -223,14 +247,14 @@ pub async fn finish_succeeded(
     let _ = sqlx::query(
         "INSERT INTO job_results (job_id, bytes_read, lines_scanned, matching_lines, created_at) 
              VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(job.id.0)
-    .bind(stats.bytes_read)
-    .bind(stats.lines_scanned)
-    .bind(stats.matching_lines)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+        )
+        .bind(job.id.0)
+        .bind(stats.bytes_read)
+        .bind(stats.lines_scanned)
+        .bind(stats.matching_lines)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
 
@@ -238,6 +262,8 @@ pub async fn finish_succeeded(
 }
 
 /// running → failed. error_code는 기계용 코드 (input_missing, invalid_utf8, task_panicked ...).
+// TODO(7주차-0): finish_succeeded와 같이 status IN ('running', 'cancelling')으로.
+//   (cancelling 중에 panic하면? Manager의 on_task_done도 이 함수를 쓴다)
 // - 문장 하나라 transaction은 필요 없다 (UPDATE 자체가 원자적).
 // - Job task(run_job)와 Manager(on_task_done, panic)가 함께 쓴다.
 pub async fn finish_failed(
@@ -250,7 +276,9 @@ pub async fn finish_failed(
     let update_ret = sqlx::query(
         "UPDATE jobs 
              SET status = 'failed', version = version + 1, finished_at = ?, updated_at = ?, error_code = ?
-             WHERE id = ? AND status = 'running' AND version = ?"
+             WHERE id = ? 
+                AND status IN ('running', 'cancelling')
+                AND version = ?"
         )
         .bind(now)
         .bind(now)
@@ -291,6 +319,7 @@ pub async fn get_result(pool: &MySqlPool, job_id: JobId) -> Result<Option<Stats>
 }
 
 /// 실행 중 진행량을 저장한다 (6주차 checkpoint). Ok(false)면 그사이 running이 아니게 된 것이다.
+// TODO(7주차-0): status IN ('running', 'cancelling')으로. 멈추기 직전까지의 진행량도 남긴다.
 // TODO(6주차-0): 구현하세요.
 // - UPDATE jobs SET bytes_read = ?, lines_scanned = ?, matching_lines = ?, updated_at = ?
 //   WHERE id = ? AND status = 'running' AND version = ?
@@ -309,10 +338,25 @@ pub async fn save_progress(
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
     // todo!("6주차-0: running·version 조건으로 진행 컬럼과 updated_at UPDATE")
+    // let update_ret = sqlx::query(
+    //     "UPDATE jobs 
+    //          SET bytes_read = ?, lines_scanned = ?, matching_lines = ?, updated_at = ?
+    //          WHERE id = ? AND status = 'running' AND version = ?"
+    //     )
+    //     .bind(stats.bytes_read)
+    //     .bind(stats.lines_scanned)
+    //     .bind(stats.matching_lines)
+    //     .bind(now)
+    //     .bind(job_id.0)
+    //     .bind(version)
+    //     .execute(pool)
+    //     .await?;
     let update_ret = sqlx::query(
         "UPDATE jobs 
              SET bytes_read = ?, lines_scanned = ?, matching_lines = ?, updated_at = ?
-             WHERE id = ? AND status = 'running' AND version = ?"
+             WHERE id = ? 
+                AND status IN ('running', 'cancelling') 
+                AND version = ?"
         )
         .bind(stats.bytes_read)
         .bind(stats.lines_scanned)
@@ -334,7 +378,7 @@ pub async fn save_progress(
 pub enum CancelOutcome {
     /// queued였고 지금 cancelled로 확정했다. 이 Job은 시작되지 않는다. → 202
     Cancelled,
-    /// 실행 중이라 취소 의도(cancel_requested)만 저장했다. 실제 중단은 7주차. → 202
+    /// 실행 중이라 취소를 요청했다 (7주차: running → cancelling). 실제 중단은 Job task가 확인한 뒤. → 202
     Requested,
     /// 이미 cancelled였다. 다시 요청해도 같은 결과다 (멱등). → 202
     AlreadyCancelled,
@@ -347,16 +391,26 @@ pub enum CancelOutcome {
 }
 
 /// 취소를 요청한다. 대기 중이면 바로 cancelled로 확정하고, 실행 중이면 의도만 기록한다.
+// TODO(7주차-0): 2번을 바꾼다. 실행 중이면 status도 cancelling으로 (version은 그대로).
+//   UPDATE jobs SET status = 'cancelling', cancel_requested = TRUE, updated_at = ?
+//   WHERE id = ? AND status IN ('running', 'cancelling')
+//   질문:
+//   - 여기서 version을 올리면 실행 중인 Job task의 finish_*와 save_progress는 어떻게 되나?
+//     (version은 "이 Job task가 아직 주인인가"를 가리는 표다. 상태 이름이 바뀐다고 주인이 바뀌지는 않는다)
+//   - cancelling을 다시 cancelling으로 UPDATE하면? (재취소. CLIENT_FOUND_ROWS, 6주차 남은 질문)
+//   - 이 UPDATE만으로 Job이 멈추나? 누가 실제로 멈추게 하나? (Manager의 토큰, 7주차-2)
 // TODO(6주차-3): 구현하세요. 조건부 UPDATE를 차례로 시도하고, 둘 다 0행이면 현재 상태를 읽어 이유를 정한다.
 // 1. queued → cancelled 확정:
 //    UPDATE jobs SET status = 'cancelled', cancel_requested = TRUE, version = version + 1,
 //                    finished_at = ?, updated_at = ?
-//    WHERE id = ? AND status = 'queued'
+//                WHERE id = ? AND status = 'queued'
 //    1행이면 Cancelled
 // 2. running(또는 cancelling) → 의도만 기록:
-//    UPDATE jobs SET cancel_requested = TRUE, updated_at = ? WHERE id = ? AND status IN ('running', 'cancelling')
+//    UPDATE jobs SET cancel_requested = TRUE, updated_at = ? 
+//                WHERE id = ? AND status IN ('running', 'cancelling')
 //    1행이면 Requested
-// 3. 둘 다 0행: SELECT status → 없으면 NotFound, cancelled면 AlreadyCancelled, 그 밖의 최종 상태면 AlreadyFinished
+// 3. 둘 다 0행: SELECT status → 없으면 NotFound, cancelled면 AlreadyCancelled, 
+//    그 밖의 최종 상태면 AlreadyFinished
 //    (JobStatus::parse가 None이면? 모르는 status — 무엇을 돌려줄지 정한다)
 // 질문:
 // - 1번과 Manager의 claim_next_queued가 같은 Job을 동시에 노리면? 둘 다 "status = 'queued'" 조건부 UPDATE다.
@@ -390,9 +444,19 @@ pub async fn request_cancel(
     }
 
     // [2]. running(또는 cancelling) → 의도만 기록
-    let update_running = sqlx::query(
+    // let update_running = sqlx::query(
+    //     "UPDATE jobs
+    //             SET cancel_requested = TRUE, updated_at = ?
+    //             WHERE id = ? AND status IN ('running', 'cancelling')
+    //     ")
+    //     .bind(now)
+    //     .bind(job_id.0)
+    //     .execute(pool)
+    //     .await?;
+    // (7주차-0) 여기서 status도 cancelling으로 바꾼다. version은 그대로.
+    let update_cancelling = sqlx::query(
         "UPDATE jobs
-                SET cancel_requested = TRUE, updated_at = ?
+                SET status = 'cancelling', cancel_requested = TRUE, updated_at = ?
                 WHERE id = ? AND status IN ('running', 'cancelling')
         ")
         .bind(now)
@@ -400,7 +464,7 @@ pub async fn request_cancel(
         .execute(pool)
         .await?;
 
-    if update_running.rows_affected() == 1 {
+    if update_cancelling.rows_affected() == 1 {
         return Ok(CancelOutcome::Requested);
     }
 
@@ -424,4 +488,88 @@ pub async fn request_cancel(
         },
         Some(_) | None => Ok(CancelOutcome::Unexpected(status)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7주차: 실행 중 취소와 timeout
+// ---------------------------------------------------------------------------
+
+/// 멈춘 Job을 확정한다: running/cancelling → cancelled 또는 timed_out. 마지막 진행량도 함께 쓴다.
+/// Ok(false)면 다른 경로가 먼저 확정한 것이다.
+// TODO(7주차-1): 구현하세요.
+// - final_status는 JobStatus::Cancelled 또는 JobStatus::TimedOut만 받는다. 그 밖이면? (호출하는 쪽의 실수 → panic? Err?)
+//   bind에는 final_status.as_str()
+// - UPDATE jobs SET status = ?, version = version + 1, finished_at = ?, updated_at = ?,
+//                   bytes_read = ?, lines_scanned = ?, matching_lines = ?
+//   WHERE id = ? AND status IN ('running', 'cancelling') AND version = ?
+// - timed_out의 error_code는? (failed와 달리 상태 이름이 이유를 말한다. NULL로 둘지 'job_timeout'을 넣을지 정한다)
+// 질문:
+// - job_results 행은 쓰지 않는다. 왜? (job_results는 "끝까지 분석한 확정 결과"다)
+// - 취소 요청 없이 timeout이 났는데 status가 running이다. 이 UPDATE가 cancelling 조건 없이도 맞나?
+// - 반대로, cancelling인데 timeout이 먼저 발동했다. timed_out으로 확정해도 되나, cancelled여야 하나?
+pub async fn finish_stopped(
+    pool: &MySqlPool,
+    job_id: JobId,
+    version: u32,
+    final_status: JobStatus,
+    stats: Stats,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    // let _ = (pool, job_id, version, final_status, stats, now);
+    // todo!("7주차-1: running/cancelling → cancelled|timed_out (version+1, 진행량 함께)")
+    match final_status {
+        JobStatus::Cancelled | JobStatus::TimedOut => {},
+        other => panic!("finish_stopped: not a stop status: {other:?} (must be Cancelled | TimedOut)"),
+    }
+
+    let update_ret = sqlx::query(
+        "UPDATE jobs
+                SET status = ?, version = version + 1, finished_at = ?, updated_at = ?,
+                    bytes_read = ?, lines_scanned = ?, matching_lines = ?
+                WHERE id = ?
+                    AND status IN ('running', 'cancelling')
+                    AND version = ?"
+        )
+        .bind(final_status.as_str())
+        .bind(now)
+        .bind(now)
+        .bind(stats.bytes_read)
+        .bind(stats.lines_scanned)
+        .bind(stats.matching_lines)
+        .bind(job_id.0)
+        .bind(version)
+        .execute(pool)
+        .await?;
+
+    if update_ret.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+/// 이 인스턴스가 실행 중인 Job 가운데 취소가 요청된(cancelling) Job의 id.
+/// Manager가 tick마다 읽어, 메모리 통지(ManagerCommand::Cancel)가 누락돼도 토큰을 취소하게 한다.
+// TODO(7주차-1): 구현하세요.
+// - SELECT id FROM jobs WHERE status = 'cancelling' AND owner_id = ?
+//   query_scalar::<_, u64>(…).fetch_all(pool) → Vec<JobId>
+// 질문:
+// - owner_id 조건이 없으면? (다른 인스턴스의 Job. 첫 완성본은 단일 인스턴스지만 9주차 복구에서 의미가 생긴다)
+// - 이 SELECT는 어떤 인덱스를 타나? (idx_jobs_status_created: status 등호. EXPLAIN으로 확인)
+// - 이미 토큰을 취소한 Job도 tick마다 다시 나온다. 문제가 되나? (cancel()은 여러 번 불러도 같다 — 멱등)
+pub async fn list_cancelling(pool: &MySqlPool, owner_id: &str) -> Result<Vec<JobId>, sqlx::Error> {
+    // let _ = (pool, owner_id);
+    // todo!("7주차-1: SELECT id … WHERE status = 'cancelling' AND owner_id = ?")
+    let job_ids = sqlx::query_scalar::<_, u64>(
+        "SELECT id FROM jobs 
+            WHERE status = 'cancelling' AND owner_id = ?"
+        )
+        .bind(owner_id)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(JobId) //== map(|id| JobId(id)); tuple struct 이름은 그 자체가 함수이다.
+        .collect();
+
+    Ok(job_ids)
 }
