@@ -625,3 +625,116 @@ pub async fn list_cancelling(pool: &MySqlPool, owner_id: &str) -> Result<Vec<Job
 
     Ok(job_ids)
 }
+
+/// 9주차: 시작할 때 정리한 결과. Manager가 로그로 남긴다.
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    /// 이전 프로세스의 running·cancelling → failed(process_interrupted)
+    pub interrupted: Vec<JobId>,
+    /// 취소 의도가 저장된 queued → cancelled
+    pub cancelled: Vec<JobId>,
+    /// 정리 뒤 남은 queued 수 (Manager가 평소처럼 claim해 다시 실행한다)
+    pub queued: u64,
+}
+
+/// 9주차: 시작할 때 한 번, 이전 프로세스가 남긴 "끝나지 않은" Job을 정리한다 (계획서 §4 복구 정책).
+// 전제: 단일 인스턴스. 이 함수가 도는 시점에는 이 프로세스가 아직 아무것도 claim하지 않았다
+//   → 지금 DB에 있는 running·cancelling은 모두 주인(Job task)이 없다.
+//   owner_id로 거르지 않는 이유: HOSTNAME은 컨테이너를 다시 만들 때마다 바뀌고(지금까지 17개),
+//   cargo watch 재시작은 같은 HOSTNAME으로 새 프로세스를 띄운다. owner_id는 "누가 실행했나"의 기록일 뿐
+//   "그 실행이 아직 살아 있나"를 알려 주지 않는다.
+// TODO(9주차-1): 구현하세요. 지금은 아무것도 하지 않는다 (8주차와 같음).
+// 하나의 transaction 안에서 (pool.begin() → … → tx.commit()):
+// 1. SELECT id FROM jobs WHERE status IN ('running', 'cancelling') FOR UPDATE   → interrupted
+//    UPDATE jobs SET status = 'failed', error_code = 'process_interrupted',
+//                    finished_at = ?, updated_at = ?, version = version + 1
+//      WHERE status IN ('running', 'cancelling')
+// 2. SELECT id FROM jobs WHERE status = 'queued' AND cancel_requested = TRUE FOR UPDATE   → cancelled
+//    UPDATE jobs SET status = 'cancelled', finished_at = ?, updated_at = ?, version = version + 1
+//      WHERE status = 'queued' AND cancel_requested = TRUE
+// 3. SELECT COUNT(*) FROM jobs WHERE status = 'queued'   → queued
+// (진행 컬럼 bytes_read 등은 건드리지 않는다: "어디까지 했나"의 마지막 기록으로 남긴다)
+// 질문:
+// - 왜 transaction과 FOR UPDATE인가? SELECT로 얻은 id 목록과 UPDATE가 바꾼 행이 같다고 어떻게 보장하나?
+//   (이 사이에 POST /jobs/{id}/cancel이 running → cancelling으로 바꿀 수 있다. handler는 Manager와 따로 돈다)
+// - version을 왜 올리나? 전제(이전 프로세스는 죽었다)가 틀려서 옛 Job task가 아직 살아 있다면,
+//   그 task의 finish_*는 어떻게 되나? (8주차 fencing)
+// - 이 함수가 COMMIT 결과를 모른 채 실패하면(8주차) 다시 불러도 안전한가? 두 번째 실행은 무엇을 찾나?
+// - cancelling이었던 Job은 사용자가 취소를 원했다. 그래도 cancelled가 아니라 failed(process_interrupted)인 이유는?
+//   (계획서 §4. "멈췄다"를 확인한 것은 Job task뿐인데, 그 task가 없다)
+// - 2번 상태(queued + cancel_requested)는 지금 코드에서 생기나? (6주차 request_cancel: queued는 바로 cancelled)
+//   그런데도 규칙을 두는 이유는?
+// - 입력 파일이 사라진 queued는? 여기서 확인해야 하나? (claim 뒤 resolve_input_path → failed(input_missing), 4주차 실험 C)
+pub async fn recover_on_startup(
+    pool: &MySqlPool,
+    now: NaiveDateTime,
+) -> Result<RecoveryReport, sqlx::Error> {
+    // let _ = (pool, now);
+    let mut tx = pool.begin().await?;
+    
+    // 1]. SELECT id FROM jobs WHERE status IN ('running', 'cancelling') FOR UPDATE   → interrupted
+    let select_ret = sqlx::query_scalar::<_, u64>(
+        "SELECT id 
+             FROM jobs 
+             WHERE status IN ('running', 'cancelling') FOR UPDATE"
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let interrupted: Vec<JobId> = select_ret.into_iter()
+        .map(|job_id| JobId(job_id))
+        .collect();
+    
+    let _update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET status = 'failed', error_code = 'process_interrupted', finished_at = ?, 
+                updated_at = ?, version = version + 1
+             WHERE status IN ('running', 'cancelling')"
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+     
+     // 2]. SELECT id FROM jobs WHERE status = 'queued' AND cancel_requested = TRUE FOR UPDATE   → cancelled
+     let select_ret = sqlx::query_scalar::<_, u64>(
+        "SELECT id 
+             FROM jobs 
+             WHERE status = 'queued' AND cancel_requested = TRUE FOR UPDATE"
+        )
+        .fetch_all(&mut *tx)
+        .await?; 
+
+    let cancelled: Vec<JobId> = select_ret.into_iter()
+        // === .map(|job_id| JobId(job_id))
+        .map(JobId)
+        .collect();
+
+    let _update_ret = sqlx::query(
+        "UPDATE jobs 
+             SET status = 'cancelled', finished_at = ?, updated_at = ?, version = version + 1
+             WHERE status = 'queued' AND cancel_requested = TRUE"
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    // 3]. SELECT COUNT(*) FROM jobs WHERE status = 'queued'   → queued
+    let select_ret = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) 
+             FROM jobs 
+             WHERE status = 'queued'"
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+    let queued = select_ret as u64;
+
+    tx.commit().await?;
+
+    Ok(RecoveryReport {
+        interrupted,
+        cancelled,
+        queued,
+    })
+}

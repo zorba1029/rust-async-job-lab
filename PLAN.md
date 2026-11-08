@@ -27,12 +27,12 @@
 | 7 | 11/20~21 | 실행 중 취소·timeout | `CancellationToken`, cancelled/timed_out | ✅ |
 | 8 | 11/27~28 | DB 장애 | DB timeout, 최종 저장 재시도, 결과 불명확(`commit_unknown`) | ✅ |
 | | | **중간 검증** | API · 실행 · DB 기록 · 취소 연결 | |
-| 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ⬜ |
+| 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ✅ |
 | 10 | 12/11~12 | 정상 종료 | SIGTERM, 접수 차단, 유예 후 취소 | ⬜ |
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 9주차 재시작 복구 (Queued 재적재, 이전 Running·Cancelling → Failed) → [`backend/PLAN.md`](backend/PLAN.md) 9주차 · 주간 기록: [`notes/`](notes/)
+**다음 시작점:** 10주차 정상 종료 (SIGTERM, 접수 차단, 유예 후 취소) → [`backend/PLAN.md`](backend/PLAN.md) 10주차 · 주간 기록: [`notes/`](notes/)
 
 ---
 

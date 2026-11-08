@@ -26,6 +26,9 @@
 //     finish_*          version+1 fencing    제한된 재시도. commit이 됐는데 응답만 잃었다면 재시도는 Ok(false)
 //     claim             queued → running     timeout + warn ("주인 없는 running"일 수 있다 → 9주차 복구)
 //     insert_queued     새 행                COMMIT 결과 모름 → 500 commit_unknown + job_id
+// - 9주차: 시작 복구. run()의 첫 일은 recover_on_startup이다 (성공할 때까지 claim하지 않는다).
+//     이전 running·cancelling → failed(process_interrupted), queued + 취소 의도 → cancelled,
+//     나머지 queued는 평소처럼 claim → 다시 실행 (오프셋부터 이어 하지 않고 처음부터).
 
 use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use sqlx::MySqlPool;
@@ -186,6 +189,8 @@ pub struct Manager {
     tasks: HashMap<task::Id, (JobId, u32)>,
     /// 7주차: 실행 중인 Job id → 그 Job task에 준 토큰. 취소 명령이나 tick에서 cancel()한다.
     tokens: HashMap<JobId, CancellationToken>,
+    /// 9주차: 시작 복구(recover_on_startup)가 끝났나. 끝나기 전에는 claim하지 않는다.
+    recovered: bool,
 }
 
 /// Manager와 handler용 손잡이를 함께 만든다. Manager는 main에서 tokio::spawn(manager.run())한다.
@@ -198,6 +203,7 @@ pub fn new(config: ManagerConfig, pool: MySqlPool) -> (Manager, ManagerHandle) {
         running: JoinSet::new(),
         tasks: HashMap::new(),
         tokens: HashMap::new(),
+        recovered: false,
     };
     (manager, ManagerHandle { tx })
 }
@@ -228,8 +234,18 @@ impl Manager {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            self.start_ready_jobs().await;
-            
+            // 9주차: 복구가 먼저다. 이전 프로세스의 running을 정리하기 전에 claim하면,
+            //   방금 이 프로세스가 claim한 running까지 "이전 것"으로 보고 failed로 만든다.
+            //   복구가 실패하면(DB 장애) claim도 하지 않고, 다음 반복(tick·명령·완료)에서 다시 시도한다.
+            //   그동안 접수(Admit)는 받는다: queued로 저장될 뿐이고, 복구가 끝나면 claim된다.
+            if !self.recovered {
+                self.recover().await;
+            }
+
+            if self.recovered {
+                self.start_ready_jobs().await;
+            }
+
             tokio::select! {
                 cmd = self.rx.recv() => {
                     match cmd {
@@ -343,14 +359,6 @@ impl Manager {
                     break;
                 }
             } 
-            // match repository::claim_next_queued(&self.pool, &self.config.owner_id, clock::now_kst()).await {
-            //     Ok(Some(job)) => self.spawn_job(job),
-            //     Ok(None) => break,  //-- queue empty
-            //     Err(e) => {
-            //         warn!(error = %e, "claim failed, retry on next tick");
-            //         break;
-            //     }
-            // }
         }
     }
 
@@ -435,6 +443,56 @@ impl Manager {
 }
 
 impl Manager {
+    /// 9주차: 시작 복구를 한 번 시도한다. 성공하면 self.recovered = true.
+    // TODO(9주차-2): 구현하세요. 지금은 DB를 보지 않고 바로 끝난 것으로 한다 (8주차와 같음).
+    // - tokio::time::timeout(self.config.db_op_timeout, repository::recover_on_startup(&self.pool, clock::now_kst())).await
+    //   Ok(Ok(report)) → self.recovered = true, 로그:
+    //       report.interrupted가 비어 있지 않으면 warn!(interrupted = ?ids, "recovery: interrupted jobs marked failed (process_interrupted)")
+    //       cancelled도 같은 식으로 (info 또는 warn)
+    //       마지막에 info!(queued = report.queued, "recovery done")   ← 정리할 것이 없어도 남긴다 (했다는 기록)
+    //       ids는 to_external()로 "job-964"처럼 찍으면 grep하기 쉽다:
+    //       let ids: Vec<String> = report.interrupted.iter().map(|id| id.to_external()).collect();
+    //   Ok(Err(e)) → warn!(error = %e, "recovery failed, retry before claiming")
+    //   Err(_)     → warn!(timeout = ?…, "recovery timed out, retry before claiming")
+    // 질문:
+    // - 복구가 실패한 채로 claim을 시작하면 무엇이 잘못되나? (위 run()의 주석)
+    // - timeout으로 COMMIT 결과를 모르는 채 다시 시도해도 되는 이유는? (recover_on_startup의 질문과 같다)
+    // - 복구가 끝나기 전에 POST /jobs/{id}/cancel이 이전 running Job에 오면? (request_cancel → cancelling, 202)
+    //   그 뒤 복구가 그 Job을 failed로 만든다. 사용자에게 틀린 응답이었나?
+    // - /ready는 복구 전에도 200이다. 복구가 끝날 때까지 503으로 둬야 할까? (생각만. 이번 범위 밖)
+    async fn recover(&mut self) {
+        match tokio::time::timeout(
+            self.config.db_op_timeout, 
+            repository::recover_on_startup(&self.pool, clock::now_kst())).await {
+            Ok(Ok(report)) => {
+                // Handle the recovery report
+                self.recovered = true;
+                if !report.interrupted.is_empty() {
+                    let ids: Vec<String> = report.interrupted.iter().map(|id| id.to_external()).collect();
+                    warn!(interrupted = ?ids, "recovery: interrupted jobs marked failed (process_interrupted)");
+                }
+                if !report.cancelled.is_empty() {
+                    let ids: Vec<String> = report.cancelled.iter().map(|id| id.to_external()).collect();
+                    info!(cancelled = ?ids, "recovery: cancelled jobs marked cancelled");
+                }
+                // if report.queued > 0 {
+                //     info!(queued = report.queued, "recovery: queued jobs remaining");
+                // }
+                info!(interrupted = report.interrupted.len(), 
+                    cancelled = report.cancelled.len(), 
+                    queued = report.queued, 
+                    "recovery done"
+                );
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "recovery failed, retry before claiming");
+            }
+            Err(_) => {
+                warn!(timeout = ?self.config.db_op_timeout, "recovery timed out, retry before claiming");
+            }
+        }
+    }
+
     /// 7주차: 실행 중인 Job의 토큰을 취소한다. source는 로그용 ("command" | "tick").
     // TODO(7주차-2): 구현하세요.
     // - self.tokens에서 job_id를 찾아 cancel()한다. 이미 취소된 토큰이면(is_cancelled) 로그 없이 넘어간다.

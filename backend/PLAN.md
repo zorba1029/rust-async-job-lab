@@ -21,9 +21,9 @@ Rust 코드(`backend/`) 단계별 계획입니다. 각 단계에서 만들 코�
 | `src/bin/migrate.rs` | migration 적용 전용 실행 파일 | ✅ |
 | `migrations/` | SQL migration (적용된 파일은 수정하지 않음) | ✅ 0001, 0002 |
 | `src/model.rs` | 요청, 응답, Job 상태 타입 | ✅ 3주차 |
-| `src/repository.rs` | SQL 접근, 접수 COMMIT 결과 불명확 분류 | ✅ 8주차 |
+| `src/repository.rs` | SQL 접근, 접수 COMMIT 결과 불명확 분류, 시작 복구 | ✅ 9주차 |
 | `src/error.rs` | 서비스 오류 → HTTP 응답 (`commit_unknown` 500 + job_id) | ✅ 8주차 |
-| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint, 취소 토큰·timeout, DB timeout·최종 저장 재시도 | ✅ 8주차 |
+| `src/manager.rs` | 접수, 대기열, task 추적, checkpoint, 취소 토큰·timeout, DB timeout·최종 저장 재시도, 복구 후 claim | ✅ 9주차 |
 | `tests/` | API와 작업 수명 통합 검증 | ⬜ |
 
 ## Job 상태 전이
@@ -492,7 +492,7 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 
 ---
 
-## 9주차 — 재시작 복구 ⬜
+## 9주차 — 재시작 복구 ✅
 
 | | 내용 |
 |---|---|
@@ -500,8 +500,33 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | **기능** | `queued` → 다시 대기열로 / 이전 `running`·`cancelling` → `failed` + `process_interrupted` / 취소 의도가 있는 `queued` → `cancelled` / 입력 파일이 없으면 `input_missing` |
 | **출력** | 영구 `running`이 남지 않은 DB, 완료 이력 보존 |
 
-- [ ] `(status, created_at)` 인덱스로 오래된 Queued부터 재적재
-- [ ] 오프셋부터 이어 하기는 하지 않음. 필요하면 새 Job으로 재시도
+**설계 (2026-11-08)**
+
+| 시작 시점 DB 상태 | 복구 | 이유 |
+|---|---|---|
+| `running`·`cancelling` | `failed` + `process_interrupted`, version+1 | 주인(Job task)이 없다. 멈췄다를 확인할 task가 없으므로 cancelling도 cancelled가 아님 (계획서 §4) |
+| `queued` + `cancel_requested` | `cancelled`, version+1 | 취소 의도가 저장돼 있다 (지금 코드에서는 생기지 않음 — 방어 규칙) |
+| `queued` | 그대로 → Manager가 평소처럼 claim (오래된 순) | 오프셋부터 이어 하지 않고 처음부터 |
+| 입력 파일 없음 | 복구에서 보지 않음 → claim 뒤 `failed(input_missing)` | 4주차 실행 경로가 이미 처리 |
+| 최종 상태 | 건드리지 않음 | 완료 이력 보존 |
+
+- **owner_id로 거르지 않는다.** HOSTNAME은 컨테이너 재생성마다 바뀌고(지금까지 17개), cargo watch 재시작은 같은 HOSTNAME의 새 프로세스다. 전제(단일 인스턴스, 이전 프로세스는 끝났다) 아래에서 "복구 전의 running은 전부 주인 없음".
+- **복구가 claim보다 먼저.** 성공할 때까지 claim하지 않고 매 반복 다시 시도한다 (DB 장애로 시작해도 나중에 수렴). 접수는 받는다.
+- **한 transaction + FOR UPDATE.** 로그에 남기는 id 목록 = 실제로 바꾼 행. 멱등이라 결과를 모른 채 실패해도 다시 하면 된다.
+
+준비됨(Claude): `repository::RecoveryReport`, `recover_on_startup` 뼈대(아무것도 안 함), `Manager.recovered` 플래그와 `run()`의 순서(복구 → claim), `Manager::recover` 뼈대(바로 성공 처리).
+
+구현:
+- [x] 9주차-1 repository: `recover_on_startup` (transaction, FOR UPDATE, 두 UPDATE, queued 수)
+  - 리뷰에서: `tx.commit()` 누락 → drop 시 rollback (로그는 성공, DB는 그대로), ② UPDATE 누락
+- [x] 9주차-2 manager: `recover` (timeout, 로그, 실패 시 다음 반복에 재시도). `recovery done`은 늘 찍음 (할 일 없음 ≠ 안 돌았음)
+- [x] 실험 0(구현 전, job-972~974): 972·973 `running` v1 300B로 멈춤, 974(queued)는 재시작 뒤 succeeded. **죽은 Job과 새 프로세스의 owner_id가 같음**(1cfa0d6f03d2) → owner_id로 못 가름
+- [x] 실험 1(job-975~977): 재시작 8ms 뒤 975·976 `failed(process_interrupted)` v2 300B, `recovery done`(.415) → 977 claim(.421) → succeeded. 964·972·973도 9주차-2 저장 시 정리
+- [x] 실험 2(job-978·979, DB stop 중 재시작): recovery failed(DNS, 약 6ms) 39번 1초 간격, claim 없음 → mysqld ready 189ms 뒤 정리. 두 Job은 **분석은 끝났지만 최종 저장 포기**(8주차 예산) → `process_interrupted`로 정리됨
+  - 기록: [`notes/week-09.md`](../notes/week-09.md)
+
+- [x] `(status, created_at)` 인덱스로 오래된 Queued부터 재적재 (0001의 `idx_jobs_status_created`, claim의 `ORDER BY created_at, id`)
+- [x] 오프셋부터 이어 하기는 하지 않음. 필요하면 새 Job으로 재시도 (진행 컬럼은 마지막 저장값으로 남김)
 
 **완료 기준:** 복구 후 상태가 영구 Running에 남지 않고 완료 이력이 보존됩니다.
 
@@ -528,7 +553,7 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `insert_queued`의 `Probe`(tx.begin/insert/commit) — 관찰용으로 남겨 둠. 로그가 많아지면 제거 | 필요할 때 |
 | Manager 자체 panic 감시: `JoinHandle`을 버려서 Manager가 죽어도 모름. 감시하거나 프로세스를 내릴지 | 10주차 |
-| `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 → 8주차: 예산(10s) 안 재시도. 예산을 넘기면 여전히 남음 (job-964) | 9주차 복구 |
+| `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 → 8주차: 예산(10s) 안 재시도. 예산을 넘기면 다음 시작 때 복구가 `process_interrupted`로 정리 (job-978·979) | 9주차에서 처리 |
 | 많은 Job이 동시에 끝나면 pool 크기 1에서 결과 저장이 줄을 섬 (N과 P) | 5주차 |
 | `model.rs`의 `validate_v1`~`v3`, `ensure` 실험 코드 (쓰이지 않음 경고) | 정리할 때 |
 | 404·405 같은 router 단계 응답은 `{"error": ...}` 형식이 아님 → fallback으로 통일할지 | 필요할 때 |
@@ -546,4 +571,8 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | 중복 접수 근본 해결: idempotency key (요청 id + UNIQUE) | 범위 밖 |
 | claim 불명확 warn 오탐 (연결 대기 timeout도 같은 warn) → acquire와 쿼리 timeout을 나눌지 | 필요할 때 |
 | `finish_*` 시도 하나에는 timeout 없음 → 예산이 실제 시간의 상한이 아님 (시도 1회 = acquire 3s) | 필요할 때 |
-| 코드의 `TODO(8주차-N)` 표식·주석 처리한 옛 코드 정리 | 커밋 전 |
+| 코드의 `TODO(8주차-N)`·`TODO(9주차-N)` 표식·주석 처리한 옛 코드 정리 | 정리할 때 |
+| 복구 실패 warn이 1초마다 (DB 37초 정지에 39줄) → 첫 실패만 warn, 이후 묶거나 backoff | 필요할 때 |
+| 결과 유실(계산 끝, 저장 실패)과 중단을 구분 못 함 → 둘 다 `process_interrupted` | 범위 밖 |
+| 복구 전에도 `/ready`는 200 (접수는 받고 실행은 안 함) → ready에 복구 완료를 넣을지 | 10주차 |
+| 단일 인스턴스 전제: 인스턴스가 둘이면 복구가 남의 running까지 failed로 → lease/heartbeat | 범위 밖 |
