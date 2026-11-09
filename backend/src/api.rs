@@ -18,6 +18,7 @@ use crate::model::{CancelAccepted, CreateJobRequest, JobAccepted, JobId, JobStat
 use crate::probe::Probe;
 use crate::repository::{self, CancelOutcome, JobRow};
 use crate::analyzer::{self, AnalyzeFileError, AnalyzeOptions, Stats};
+use tokio_util::sync::CancellationToken;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::{Level, debug, info, warn, error};
 
@@ -28,9 +29,22 @@ pub struct AppState {
     /// 입력 로그 디렉터리 (INPUT_DIR, compose: ./backend/fixtures → /data/input read-only)
     pub input_dir: PathBuf,
     /// Job Manager에게 통지를 보내는 손잡이 (4주차)
-    pub manager: ManagerHandle,
+    pub manager_handle: ManagerHandle,
     /// 7주차: 새 Job의 실행 예산 (JOB_TIMEOUT_MS, 기본 DEFAULT_JOB_TIMEOUT_MS)
     pub job_timeout_ms: u32,
+    /// 10주차: 종료 시작 스위치 (main이 SIGTERM을 받으면 cancel). create_job·ready가 보고 503을 낸다.
+    pub shutdown: CancellationToken,
+}
+
+/// 10주차: handler가 AppState 전체 대신 종료 스위치만 꺼내 쓰도록 하는 newtype.
+// CancellationToken을 그대로 FromRef하지 않는 이유: 나중에 token이 하나 더 생기면 타입만으로 구분할 수 없다.
+#[derive(Clone)]
+pub struct ShutdownSignal(pub CancellationToken);
+
+impl FromRef<AppState> for ShutdownSignal {
+    fn from_ref(state: &AppState) -> Self {
+        ShutdownSignal(state.shutdown.clone())
+    }
 }
 
 /// 7주차: create_job이 AppState 전체 대신 실행 예산만 꺼내 쓰도록 하는 newtype.
@@ -52,7 +66,7 @@ impl FromRef<AppState> for MySqlPool {
 
 impl FromRef<AppState> for ManagerHandle {
     fn from_ref(state: &AppState) -> Self {
-        state.manager.clone()
+        state.manager_handle.clone()
     }
 }
 
@@ -131,7 +145,14 @@ async fn health() -> StatusCode {
 //         } => result
 //     }
 // }
-async fn ready(State(pool): State<MySqlPool>) -> StatusCode {
+async fn ready(
+    State(pool): State<MySqlPool>,
+    State(ShutdownSignal(shutdown)): State<ShutdownSignal>,
+) -> StatusCode {
+    // 10주차: 종료 중이면 DB를 보지 않고 503. 앞단(로드밸런서 등)이 이 인스턴스로 새 요청을 보내지 않게 한다.
+    if shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     tokio::select! {
         biased;
 
@@ -375,8 +396,9 @@ async fn debug_block_offload(Query(query): Query<BlockQuery>) -> String {
 /// 202는 Queued 레코드가 commit된 뒤에만 반환한다 (계획서 §3, §6).
 async fn create_job(
     // State(pool): State<MySqlPool>,
-    State(manager): State<ManagerHandle>,
+    State(manager_handle): State<ManagerHandle>,
     State(JobTimeout(timeout_ms)): State<JobTimeout>,
+    State(ShutdownSignal(shutdown)): State<ShutdownSignal>,
     // Json<T>를 바로 받으면 본문이 잘못됐을 때 axum이 text/plain으로 거절한다.
     // Result로 받아서 거절도 우리 ApiError 형식({"error": ...})으로 바꾼다.
     payload: Result<Json<CreateJobRequest>, JsonRejection>,
@@ -387,6 +409,13 @@ async fn create_job(
     // - 소유: req와 new_job은 .await를 넘어 살아 있으므로 handler Future 상태에 저장된다.
     //   new_job은 req의 문자열을 빌리므로(&str) req보다 오래 살 수 없다. 이 Future는 worker를 옮겨 다니므로 Send다.
     // - 같은 요청을 다시 보내면 새 Job이 생긴다. 재시도와 새 요청을 구분하려면 idempotency key가 필요하다 (후속).
+    // 10주차: 문 닫기. 종료 중이면 저장하지 않고 503 shutting_down.
+    // - 이 확인과 Manager의 접수 사이에 SIGTERM이 오면 그 Job은 queued로 저장될 수 있다.
+    //   그래도 괜찮다: queued는 DB에 남고 다음 시작 때 실행된다 (종료 정책 2번).
+    if shutdown.is_cancelled() {
+        return Err(ApiError::ShuttingDown);
+    }
+
     let req = match payload {
         Ok(Json(req)) => req,
         Err(rejection) => {
@@ -413,7 +442,7 @@ async fn create_job(
         contains: req.contains,
         timeout_ms, // 7주차: JOB_TIMEOUT_MS (기본 DEFAULT_JOB_TIMEOUT_MS)
     };
-    let ret_job: JobId = manager.admit(admit_req).await?;
+    let ret_job: JobId = manager_handle.admit(admit_req).await?;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -436,7 +465,6 @@ async fn read_job(
         None => return Err(ApiError::InvalidJobId),
     };
 
-    // --let fetched_job = match repository::get_job(&pool, job_id).await.unwrap() {
     // let fetched_job = match repository::get_job(&pool, job_id).await? {
     //     Some(job_row) => job_row,
     //     None => return Err(ApiError::JobNotFound)
@@ -446,9 +474,9 @@ async fn read_job(
         .ok_or(ApiError::JobNotFound)?;
 
     // 4주차: 성공한 Job만 job_results에 확정 결과가 있다.
-    let result = repository::get_result(&pool, job_id).await?;
+    let result_stats = repository::get_result(&pool, job_id).await?;
 
-    let job_view = job_view(fetched_job, result)?;
+    let job_view = job_view(fetched_job, result_stats)?;
 
     Ok(Json(job_view))
 }

@@ -28,11 +28,11 @@
 | 8 | 11/27~28 | DB 장애 | DB timeout, 최종 저장 재시도, 결과 불명확(`commit_unknown`) | ✅ |
 | | | **중간 검증** | API · 실행 · DB 기록 · 취소 연결 | |
 | 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ✅ |
-| 10 | 12/11~12 | 정상 종료 | SIGTERM, 접수 차단, 유예 후 취소 | ⬜ |
+| 10 | 12/11~12 | 정상 종료 | SIGTERM, 접수 차단, 유예 후 취소 | ✅ |
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 10주차 정상 종료 (SIGTERM, 접수 차단, 유예 후 취소) → [`backend/PLAN.md`](backend/PLAN.md) 10주차 · 주간 기록: [`notes/`](notes/)
+**다음 시작점:** 11주차 이미지·배포 준비 (멀티스테이지, non-root, ARM64, 앱이 PID 1 → `compose stop`으로 정상 종료 확인) → [`backend/PLAN.md`](backend/PLAN.md) 11주차 · 주간 기록: [`notes/`](notes/)
 
 ---
 
@@ -85,9 +85,9 @@
 - [x] 입력 디렉터리를 backend에 **read-only bind mount** (`./backend/fixtures` → `/data/input`, `INPUT_DIR`)
 - [ ] `.dockerignore`에도 같은 입력 경계 적용
 
-### 정상 종료 연동 (10주차) ⬜
+### 정상 종료 연동 (10주차) ✅
 
-- [ ] compose `stop_grace_period`를 앱의 정리 시간보다 길게
+- [x] compose `stop_grace_period`를 앱의 정리 시간보다 길게 (20s > 앱 최대 16s). 개발 compose는 PID 1이 sh라 `compose stop`의 SIGTERM이 앱에 안 닿음 → 11주차 이미지에서 확인
 
 ### 실행용 이미지 (11주차) ⬜
 

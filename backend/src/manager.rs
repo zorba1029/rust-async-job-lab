@@ -70,6 +70,8 @@ pub struct ManagerConfig {
     pub db_op_timeout: Duration,
     /// 8주차 실험용: 접수 INSERT와 COMMIT 사이에 쉬는 시간 (JOB_DEBUG_COMMIT_DELAY_MS)
     pub debug_commit_delay: Duration,
+    /// 10주차: 종료 시작 뒤 실행 중인 Job이 스스로 끝나기를 기다리는 시간 G (SHUTDOWN_GRACE_MS)
+    pub shutdown_grace: Duration,
 }
 
 /// 접수할 Job의 입력. handler가 만들어 Manager task에게 넘긴다.
@@ -177,6 +179,9 @@ struct JobContext {
     finish_retry: Duration,
     /// 8주차: checkpoint 한 번의 최대 대기
     checkpoint_timeout: Duration,
+    /// 10주차: 유예 끝 스위치(Manager.grace_over)의 clone. 켜지면 Job은 멈추고 failed(shutdown)으로 저장한다.
+    ///   사용자 취소용 token(Job마다 따로)과 나눠 둔 이유: 어느 팔이 깨어났나로 "왜 멈췄나"를 구분한다.
+    grace_over: CancellationToken,
 }
 
 pub struct Manager {
@@ -191,10 +196,22 @@ pub struct Manager {
     tokens: HashMap<JobId, CancellationToken>,
     /// 9주차: 시작 복구(recover_on_startup)가 끝났나. 끝나기 전에는 claim하지 않는다.
     recovered: bool,
+    /// 10주차: 종료 시작 스위치 (main의 shutdown token clone). main이 SIGTERM을 받으면 cancel한다.
+    shutdown: CancellationToken,
+    /// 10주차: 유예 끝 스위치. Manager가 만들고, 유예 시간이 끝나면 Manager가 cancel한다.
+    ///   모든 Job task가 clone(JobContext.grace_over)을 들고 있으므로 한 번의 cancel로 전부에게 알린다.
+    grace_over: CancellationToken,
+    /// 10주차: 종료 중인가 (shutdown을 본 뒤 true). true면 claim하지 않는다.
+    shutting_down: bool,
 }
 
 /// Manager와 handler용 손잡이를 함께 만든다. Manager는 main에서 tokio::spawn(manager.run())한다.
-pub fn new(config: ManagerConfig, pool: MySqlPool) -> (Manager, ManagerHandle) {
+// 10주차: shutdown은 main이 만든 "종료 시작" token의 clone이다. Manager는 그것을 듣기만 한다.
+pub fn new(
+    config: ManagerConfig,
+    pool: MySqlPool,
+    shutdown: CancellationToken,
+) -> (Manager, ManagerHandle) {
     let (tx, rx) = mpsc::channel(config.admit_channel_capacity);
     let manager = Manager {
         config,
@@ -204,6 +221,9 @@ pub fn new(config: ManagerConfig, pool: MySqlPool) -> (Manager, ManagerHandle) {
         tasks: HashMap::new(),
         tokens: HashMap::new(),
         recovered: false,
+        shutdown,
+        grace_over: CancellationToken::new(),
+        shutting_down: false,
     };
     (manager, ManagerHandle { tx })
 }
@@ -233,7 +253,45 @@ impl Manager {
         // 루프가 늦어져 tick을 놓쳐도 몰아서 실행하지 않는다.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        // TODO(10주차-2): 정상 종료. 지금은 shutdown을 듣지 않는다 (9주차와 같음).
+        // signal-lab과 다른 점: JoinSet(self.running)과 Job token은 Manager가 소유한다 (run(mut self)로 move됨).
+        // 그래서 "기다리기 · 유예 끝에 취소 · 끝났나 확인"은 main이 아니라 여기서 한다.
+        //
+        // 1. 유예 타이머를 loop 전에 미리 만들어 둔다 (아직 울리면 안 되니 아주 먼 미래로):
+        //      let grace = tokio::time::sleep(Duration::from_secs(60 * 60 * 24 * 365));
+        //      tokio::pin!(grace);
+        //    종료가 시작되면 그때 다시 맞춘다: grace.as_mut().reset(tokio::time::Instant::now() + self.config.shutdown_grace);
+        //    (signal-lab의 deadline과 같은 pinned Sleep. 다른 점은 "나중에 reset"한다는 것)
+        //
+        // 2. loop 맨 위: 종료 중이고 실행 중인 Job이 없으면 끝낸다.
+        //      if self.shutting_down && self.running.is_empty() { info!("shutdown: no running jobs, manager exits"); break; }
+        //
+        // 3. claim 중단: 아래 `if self.recovered`에 `&& !self.shutting_down`을 더한다 (9주차 recovered와 같은 문).
+        //
+        // 4. select!에 팔 두 개를 더한다:
+        //      _ = self.shutdown.cancelled(), if !self.shutting_down => {
+        //          self.shutting_down = true;
+        //          grace를 reset (지금 + shutdown_grace)
+        //          info!(running = self.running.len(), grace = ?self.config.shutdown_grace, "shutdown: stop claiming, waiting for running jobs");
+        //      }
+        //      _ = &mut grace, if self.shutting_down && !self.grace_over.is_cancelled() => {
+        //          self.grace_over.cancel();   // 모든 Job task가 들고 있는 clone이 함께 깨어난다
+        //          warn!(running = self.running.len(), "shutdown: grace period over, stopping running jobs");
+        //      }
+        //    기다리기는 따로 쓰지 않는다: 평소 루프가 그대로 돌며 join_next_with_id 팔(on_task_done)이 끝난 Job을 수집한다.
+        //    (signal-lab TODO 2: 한 팔 안에서 기다리면 다른 팔이 멈춘다 → 여기서는 루프 자체가 기다리기다)
+        //
+        // 질문 (구현 뒤 실험에서 확인):
+        // - `if !self.shutting_down` 조건이 없으면 shutdown 팔은 어떻게 되나? (이미 취소된 token의 cancelled()는 매번 바로 Ready)
+        let grace = tokio::time::sleep(Duration::from_secs(60 * 60 * 24 * 365));
+        tokio::pin!(grace);
+        
         loop {
+            if self.shutting_down && self.running.is_empty() {
+                info!("shutdown: no running jobs, manager exits");
+                break;
+            }
+
             // 9주차: 복구가 먼저다. 이전 프로세스의 running을 정리하기 전에 claim하면,
             //   방금 이 프로세스가 claim한 running까지 "이전 것"으로 보고 failed로 만든다.
             //   복구가 실패하면(DB 장애) claim도 하지 않고, 다음 반복(tick·명령·완료)에서 다시 시도한다.
@@ -242,7 +300,7 @@ impl Manager {
                 self.recover().await;
             }
 
-            if self.recovered {
+            if self.recovered && !self.shutting_down {
                 self.start_ready_jobs().await;
             }
 
@@ -277,6 +335,22 @@ impl Manager {
                 Some(result) = self.running.join_next_with_id(), if !self.running.is_empty() => {
                     self.on_task_done(result).await;
                 },
+                _ = self.shutdown.cancelled(), if !self.shutting_down => {
+                    self.shutting_down = true;
+                    grace.as_mut().reset(tokio::time::Instant::now() + self.config.shutdown_grace);
+                    info!(
+                        running = self.running.len(), 
+                        grace = ?self.config.shutdown_grace, 
+                        "shutdown: stop claiming, waiting for running jobs"
+                    );
+                },
+                _ = &mut grace, if self.shutting_down && !self.grace_over.is_cancelled() => {
+                    self.grace_over.cancel();   // 모든 Job task가 들고 있는 clone이 함께 깨어난다
+                    warn!(
+                        running = self.running.len(), 
+                        "shutdown: grace period over, stopping running jobs"
+                    );
+                }
             }
         }
     }
@@ -310,20 +384,19 @@ impl Manager {
         };
         // 8주차: "확실히 저장 안 됨"(NotStored)과 "모름"(CommitUnknown)을 구분해 올린다.
         let job_id = match repository::insert_queued(
-            &self.pool,
-            &new_job,
-            self.config.db_op_timeout,
-            self.config.debug_commit_delay,
-        )
-        .await
-        {
-            Ok(job_id) => job_id,
-            Err(repository::InsertError::NotStored(e)) => return Err(AdmitError::Database(e)),
-            Err(repository::InsertError::CommitUnknown { job_id, reason }) => {
-                warn!(job_id = %job_id.to_external(), %reason, "admit: commit result unknown, job may or may not be stored");
-                return Err(AdmitError::CommitUnknown(job_id));
-            }
-        };
+                &self.pool,
+                &new_job,
+                self.config.db_op_timeout,
+                self.config.debug_commit_delay,
+            )
+            .await {
+                Ok(job_id) => job_id,
+                Err(repository::InsertError::NotStored(e)) => return Err(AdmitError::Database(e)),
+                Err(repository::InsertError::CommitUnknown { job_id, reason }) => {
+                    warn!(job_id = %job_id.to_external(), %reason, "admit: commit result unknown, job may or may not be stored");
+                    return Err(AdmitError::CommitUnknown(job_id));
+                }
+            };
 
         info!(job_id = %job_id.to_external(), queued = count + 1, max_queued = self.config.max_queued, "job admitted");
 
@@ -372,6 +445,7 @@ impl Manager {
             debug_panic_pattern: self.config.debug_panic_pattern.clone(),
             finish_retry: self.config.finish_retry,
             checkpoint_timeout: self.config.checkpoint_timeout,
+            grace_over: self.grace_over.clone(),
         };
         let (job_id, version) = (job.id, job.version);
         // TODO(7주차-2): 토큰을 self.tokens에 등록한다 (job_id → token). task에는 clone을 준다.
@@ -424,8 +498,10 @@ impl Manager {
 
                 if join_error.is_panic() {
                     // Job task가 정리하기 전에 죽었다. Manager가 대신 정리한다.
-                    match repository::finish_failed(&self.pool, job_id, version, 
-                                "task_panicked", clock::now_kst()).await {
+                    match repository::finish_failed(
+                        &self.pool, job_id, version, 
+                                "task_panicked", clock::now_kst()
+                    ).await {
                         Ok(saved) => {
                             error!(job_id = %job_id.to_external(), saved, "job panicked, marked failed");
                         }
@@ -563,6 +639,8 @@ enum JobOutcome {
     Cancelled(Stats),
     /// 실행 예산(timeout_ms)을 넘겨 멈췄다. 마지막 진행량 → finish_stopped(timed_out)
     TimedOut(Stats),
+    /// 10주차: 정상 종료의 유예 시간이 끝나 멈췄다. 마지막 진행량 → finish_shutdown (failed + 'shutdown')
+    Shutdown(Stats),
 }
 
 /// 분석 Future의 결과(`Result`)를 JobOutcome으로. select!의 분석 완료 분기에서 `result.into()`로 쓴다.
@@ -632,6 +710,13 @@ async fn run_job(job: ClaimedJob, ctx: JobContext, token: CancellationToken) {
             .await,
             format!("timed_out: {stats:?}"),
         ),
+        JobOutcome::Shutdown(stats) => (
+            save_with_retry(budget, || {
+                repository::finish_shutdown(&ctx.pool, job.id, job.version, stats, clock::now_kst())
+            })
+            .await,
+            format!("shutdown: {stats:?}"),
+        ),
     };
 
     match saved {
@@ -676,7 +761,6 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, sqlx::Error>>,
 {
-    // let _ = budget;
     let deadline = tokio::time::Instant::now() + budget;
     let mut delay = Duration::from_millis(200);
     let mut n = 1;
@@ -790,9 +874,16 @@ async fn analyze_with_checkpoints(
             _ = token.cancelled() => {
                 return JobOutcome::Cancelled(*rx.borrow());
             },
+            // TODO(10주차-3): 유예 끝 팔을 더한다. 지금은 grace_over가 켜져도 Job이 멈추지 않는다.
+            //   _ = ctx.grace_over.cancelled() => return JobOutcome::Shutdown(*rx.borrow()),
+            //   → run_job이 finish_shutdown(failed + 'shutdown', 진행량)으로 저장한다 (준비됨).
+            // 질문: 사용자 취소(token)와 유예 끝(grace_over)을 token 하나로 합치면 무엇을 잃나?
             _ = &mut deadline => {
                 return JobOutcome::TimedOut(*rx.borrow());
             },
+            _ = ctx.grace_over.cancelled() => {
+                return JobOutcome::Shutdown(*rx.borrow());
+            }
         }
     }
 }

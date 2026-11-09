@@ -94,7 +94,7 @@ pub async fn insert_queued(
             "tx.insert",
             sqlx::query(
                 "INSERT INTO jobs (input_key, contains, status, created_at, timeout_ms, updated_at) \
-                                    VALUES (?, ?, ?, ?, ?, ?)",
+                             VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(job.input_key)
             .bind(job.contains)
@@ -115,9 +115,7 @@ pub async fn insert_queued(
     
     let job_id = JobId(sql_result.last_insert_id());
 
-    match tokio::time::timeout( 
-            commit_timeout, 
-            Probe::new("tx.commit", tx.commit())).await {
+    match tokio::time::timeout(commit_timeout, Probe::new("tx.commit", tx.commit())).await {
         Ok(Ok(())) => Ok(job_id),
         Ok(Err(e)) => Err(InsertError::CommitUnknown {
             job_id,
@@ -600,6 +598,39 @@ pub async fn finish_stopped(
     Ok(true)
 }
 
+/// 10주차: 정상 종료의 유예 시간이 끝나 멈춘 Job → failed + error_code='shutdown', 마지막 진행량 함께 (version+1).
+// - finish_stopped(cancelled|timed_out)와 같은 모양이고 status·error_code만 다르다.
+// - 9주차 process_interrupted(다음 프로세스가 짐작으로 기록)와 달리, 그 Job을 실행하던 task가 직접 기록한다.
+//   그래서 DB만 보고도 "정상 종료로 멈춤(shutdown)"과 "강제 종료·결과 모름(process_interrupted)"이 구분된다.
+pub async fn finish_shutdown(
+    pool: &MySqlPool,
+    job_id: JobId,
+    version: u32,
+    stats: Stats,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let update_ret = sqlx::query(
+        "UPDATE jobs
+            SET status = 'failed', error_code = 'shutdown', version = version + 1,
+                finished_at = ?, updated_at = ?,
+                bytes_read = ?, lines_scanned = ?, matching_lines = ?
+          WHERE id = ?
+            AND status IN ('running', 'cancelling')
+            AND version = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(stats.bytes_read)
+    .bind(stats.lines_scanned)
+    .bind(stats.matching_lines)
+    .bind(job_id.0)
+    .bind(version)
+    .execute(pool)
+    .await?;
+
+    Ok(update_ret.rows_affected() > 0)
+}
+
 /// 이 인스턴스가 실행 중인 Job 가운데 취소가 요청된(cancelling) Job의 id.
 /// Manager가 tick마다 읽어, 메모리 통지(ManagerCommand::Cancel)가 누락돼도 토큰을 취소하게 한다.
 // TODO(7주차-1): 구현하세요.
@@ -669,10 +700,9 @@ pub async fn recover_on_startup(
     pool: &MySqlPool,
     now: NaiveDateTime,
 ) -> Result<RecoveryReport, sqlx::Error> {
-    // let _ = (pool, now);
     let mut tx = pool.begin().await?;
     
-    // 1]. SELECT id FROM jobs WHERE status IN ('running', 'cancelling') FOR UPDATE   → interrupted
+    // 1]. SELECT id FROM jobs WHERE status IN ('running', 'cancelling') FOR UPDATE -> interrupted
     let select_ret = sqlx::query_scalar::<_, u64>(
         "SELECT id 
              FROM jobs 
@@ -696,7 +726,7 @@ pub async fn recover_on_startup(
         .execute(&mut *tx)
         .await?;
      
-     // 2]. SELECT id FROM jobs WHERE status = 'queued' AND cancel_requested = TRUE FOR UPDATE   → cancelled
+     // 2]. SELECT id FROM jobs WHERE status = 'queued' AND cancel_requested = TRUE FOR UPDATE -> cancelled
      let select_ret = sqlx::query_scalar::<_, u64>(
         "SELECT id 
              FROM jobs 
@@ -706,8 +736,7 @@ pub async fn recover_on_startup(
         .await?; 
 
     let cancelled: Vec<JobId> = select_ret.into_iter()
-        // === .map(|job_id| JobId(job_id))
-        .map(JobId)
+        .map(JobId)  // === .map(|job_id| JobId(job_id))
         .collect();
 
     let _update_ret = sqlx::query(
@@ -720,7 +749,7 @@ pub async fn recover_on_startup(
         .execute(&mut *tx)
         .await?;
 
-    // 3]. SELECT COUNT(*) FROM jobs WHERE status = 'queued'   → queued
+    // 3]. SELECT COUNT(*) FROM jobs WHERE status = 'queued' -> queued
     let select_ret = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) 
              FROM jobs 

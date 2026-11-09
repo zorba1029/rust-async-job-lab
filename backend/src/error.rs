@@ -40,6 +40,8 @@ pub enum ApiError {
     /// 503(Database)은 "확실히 저장 안 됨, 다시 보내도 됨"으로 남겨 두고, 이것은 500 + job_id로 구분한다.
     /// 클라이언트는 다시 보내기 전에 GET /jobs/{job_id}: 200이면 접수됨(다시 보내면 중복), 404면 안 됨.
     CommitUnknown(JobId),
+    /// 10주차: 종료 중이다 (SIGTERM을 받음). 저장하지 않았다. 다른 인스턴스나 재시작 뒤에 다시 보내면 된다.
+    ShuttingDown,
 }
 
 impl ApiError {
@@ -59,6 +61,7 @@ impl ApiError {
             ApiError::ManagerUnavailable => "manager_unavailable",
             ApiError::JobAlreadyFinished => "job_already_finished",
             ApiError::CommitUnknown(_) => "commit_unknown",
+            ApiError::ShuttingDown => "shutting_down",
         }
     }
 
@@ -77,7 +80,10 @@ impl ApiError {
             ApiError::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::CorruptRow | ApiError::CommitUnknown(_) => StatusCode::INTERNAL_SERVER_ERROR,
             // 계획서 §6: 대기열이 가득 찼으면 유효한 요청이라도 503으로 거절한다
-            ApiError::QueueFull | ApiError::AdmissionBusy | ApiError::ManagerUnavailable => {
+            ApiError::QueueFull
+            | ApiError::AdmissionBusy
+            | ApiError::ManagerUnavailable
+            | ApiError::ShuttingDown => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
         }

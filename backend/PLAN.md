@@ -532,13 +532,47 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 
 ---
 
-## 10주차 — 정상 종료 ⬜
+## 10주차 — 정상 종료 ✅
 
 | | 내용 |
 |---|---|
 | **입력** | SIGTERM |
 | **기능** | ① readiness와 새 접수 차단 ② 대기 Job은 `queued`로 남김 ③ 실행 Job에 유예 시간 ④ 유예 후 취소 요청과 종료 이유 저장 ⑤ task 종료와 DB 반영 확인 후 pool·프로세스 종료 |
 | **출력** | 정상 종료된 프로세스, 다음 시작에서 복구 가능한 DB |
+
+**설계 (2026-11-09)**
+
+```
+main                                   Manager::run                            Job task
+0. term.recv() → shutdown.cancel() ─►  shutdown 팔: shutting_down, 유예 타이머 reset
+1. create_job·ready: 503              1. claim 중단 (recovered && !shutting_down)
+                                      2. 평소 루프가 끝난 Job 수집 (on_task_done)    스스로 끝나면 succeeded
+                                      3. 유예 끝: grace_over.cancel() ──────────►  grace_over 팔 → failed(shutdown)
+                                      4. shutting_down && running 빔 → run() 끝
+5. timeout(shutdown_wait, manager_task) → server_stop.cancel() → server_task → pool.close() → 끝
+```
+
+- **소유권이 경계:** JoinSet과 Job token은 Manager가 소유한다(`run(mut self)`로 move). 기다리기·취소·확인은 Manager 안에서, main은 알리기(token)와 Manager task 기다리기(JoinHandle).
+- **스위치 세 개:** `shutdown`(main, 문 닫기) · `grace_over`(Manager, 유예 끝 → 모든 Job) · `server_stop`(main, 마지막에 서버). 사용자 취소 token과 grace_over를 나눠 "왜 멈췄나"를 구분.
+- **유예 끝 상태:** `failed` + `error_code='shutdown'` (b안). 9주차 `process_interrupted`와 DB에서 구분된다. 스키마 변경 없음.
+- **서버는 마지막에 멈춘다:** `with_graceful_shutdown`이 시작되면 새 연결을 받지 않으므로, 유예 동안 503을 주려면 Manager가 끝난 뒤에 멈춘다.
+- **기다리는 시간:** 유예 `SHUTDOWN_GRACE_MS`(5s), main은 유예 + `JOB_FINISH_RETRY_MS`(10s) + 1s = 16s, compose `stop_grace_period` 20s.
+- 개발 compose는 PID 1이 `sh`라 `docker compose stop`의 SIGTERM이 앱에 안 닿는다 → 실험은 `pkill -TERM`, 실행 이미지는 11주차.
+
+준비됨(Claude): tokio `signal` feature, `ApiError::ShuttingDown`(503 `shutting_down`), `AppState.shutdown` + `ShutdownSignal`, `create_job`·`ready`의 503, `repository::finish_shutdown`, `ManagerConfig.shutdown_grace`, `Manager.{shutdown, grace_over, shutting_down}`, `manager::new(…, shutdown)`, `JobContext.grace_over`, `JobOutcome::Shutdown` → `run_job`이 `finish_shutdown`, main의 `shutdown` token·`shutdown_wait`, compose `SHUTDOWN_GRACE_MS`·`stop_grace_period: 20s`.
+
+선행 실습: [`signal-lab`](../../signal-lab/notes/signal-token-join.md) (signal, CancellationToken, join, timeout)
+
+구현:
+- [x] 10주차-1 main: 신호 등록 → Manager·서버 task → SIGTERM → shutdown.cancel → timeout(Manager) → 서버 멈춤 → pool close
+  - 리뷰에서: 신호 등록을 `axum::serve(...).await` 뒤에 둠 → 도달하지 않음. 서버를 task로 넘겨 main을 비움
+- [x] 10주차-2 manager: 유예 타이머(pinned Sleep, reset), claim 중단, shutdown 팔, 유예 끝 팔, 종료 조건
+- [x] 10주차-3 Job task: grace_over 팔 → `JobOutcome::Shutdown`
+- [x] 실험 0(구현 전, job-982): `pkill -TERM` → 로그 없이 사라짐, 재시작 뒤 `process_interrupted` (= `-KILL`과 같음)
+- [x] 실험 1(job-985, 5초째 SIGTERM): 유예 중 POST·ready 503 → 3.46초 뒤 succeeded 824B → manager exits → bye (유예 5초를 다 쓰지 않음)
+- [x] 실험 2(job-986·987 실행 + 988 대기, 1초째 SIGTERM): 5.003초 뒤 grace over → 두 Job `failed(shutdown)` v2 650B(멈춘 순간 값), 988 queued → 재시작 `queued=1` → succeeded
+- [x] 실험 3: 기존 기록과 비교 — SIGKILL 975·976 `process_interrupted` 300B(마지막 checkpoint) vs SIGTERM `shutdown` 650B. error_code로 구분
+  - 기록: [`notes/week-10.md`](../notes/week-10.md)
 
 **완료 기준:** 정상 종료와 강제 종료를 구분하고 각각의 DB 상태를 설명합니다.
 
@@ -552,7 +586,7 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | `else` 분기의 `concat`도 `pending` 버퍼 재사용으로 바꿀지 (큰 파일로 측정 후. 2-4는 작은 파일만 사용) | 필요할 때 |
 | `Probe`는 Ready의 값(Ok/Err)을 보여 주지 않음 | 필요할 때 |
 | `insert_queued`의 `Probe`(tx.begin/insert/commit) — 관찰용으로 남겨 둠. 로그가 많아지면 제거 | 필요할 때 |
-| Manager 자체 panic 감시: `JoinHandle`을 버려서 Manager가 죽어도 모름. 감시하거나 프로세스를 내릴지 | 10주차 |
+| Manager 자체 panic 감시: 10주차부터 종료 때 `timeout(manager_task)`의 `Ok(Err)`로 앎. 실행 중 panic은 여전히 모름 | 필요할 때 |
 | `finish_*`가 DB 오류로 실패하면 Job이 `running`으로 남음 → 8주차: 예산(10s) 안 재시도. 예산을 넘기면 다음 시작 때 복구가 `process_interrupted`로 정리 (job-978·979) | 9주차에서 처리 |
 | 많은 Job이 동시에 끝나면 pool 크기 1에서 결과 저장이 줄을 섬 (N과 P) | 5주차 |
 | `model.rs`의 `validate_v1`~`v3`, `ensure` 실험 코드 (쓰이지 않음 경고) | 정리할 때 |
@@ -571,8 +605,10 @@ run_job ─ analyze_with_checkpoints(…, token) → JobOutcome
 | 중복 접수 근본 해결: idempotency key (요청 id + UNIQUE) | 범위 밖 |
 | claim 불명확 warn 오탐 (연결 대기 timeout도 같은 warn) → acquire와 쿼리 timeout을 나눌지 | 필요할 때 |
 | `finish_*` 시도 하나에는 timeout 없음 → 예산이 실제 시간의 상한이 아님 (시도 1회 = acquire 3s) | 필요할 때 |
-| 코드의 `TODO(8주차-N)`·`TODO(9주차-N)` 표식·주석 처리한 옛 코드 정리 | 정리할 때 |
+| 코드의 `TODO(8주차-N)`·`TODO(9주차-N)`·`TODO(10주차-N)` 표식·주석 처리한 옛 코드 정리 | 정리할 때 |
 | 복구 실패 warn이 1초마다 (DB 37초 정지에 39줄) → 첫 실패만 warn, 이후 묶거나 backoff | 필요할 때 |
 | 결과 유실(계산 끝, 저장 실패)과 중단을 구분 못 함 → 둘 다 `process_interrupted` | 범위 밖 |
-| 복구 전에도 `/ready`는 200 (접수는 받고 실행은 안 함) → ready에 복구 완료를 넣을지 | 10주차 |
+| 복구 전에도 `/ready`는 200 (접수는 받고 실행은 안 함) → ready에 복구 완료를 넣을지 (10주차는 종료 중 503만) | 필요할 때 |
 | 단일 인스턴스 전제: 인스턴스가 둘이면 복구가 남의 running까지 failed로 → lease/heartbeat | 범위 밖 |
+| 유예 중 DB 장애: 멈춘 Job 저장 재시도(10s)와 main 대기(16s)가 맞물림 — 실험 안 함 | 필요할 때 |
+| SIGINT(Ctrl+C)도 같은 정리 흐름을 탈지 (지금은 SIGTERM만) | 필요할 때 |

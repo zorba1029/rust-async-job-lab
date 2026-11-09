@@ -11,7 +11,9 @@ mod telemetry;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tracing::{Instrument, info, info_span};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, info, info_span, warn, error};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,7 +79,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Manager 루프의 DB 한 번(claim, list_cancelling, 접수 commit). acquire_timeout(3초)보다 짧아야 의미가 있다.
         db_op_timeout: Duration::from_millis(env_or("DB_OP_TIMEOUT_MS", 1000)?),
         debug_commit_delay: Duration::from_millis(env_or("JOB_DEBUG_COMMIT_DELAY_MS", 0)?),
+        // 10주차: SIGTERM 뒤 실행 중인 Job이 스스로 끝나기를 기다리는 시간. 넘기면 failed(shutdown)으로 멈춘다.
+        shutdown_grace: Duration::from_millis(env_or("SHUTDOWN_GRACE_MS", 5_000)?),
     };
+    
+    // 10주차: main이 Manager를 기다리는 최대 시간 = 유예 + 멈춘 Job의 최종 저장 재시도 예산 + 여유 1초.
+    //   compose의 stop_grace_period(20s)는 이것(기본 16초)보다 길어야 SIGKILL 전에 끝난다.
+    let shutdown_wait = manager_config.shutdown_grace + manager_config.finish_retry + Duration::from_secs(1);
+
     info!(
         n_max_running = manager_config.max_running,
         q_max_queued = manager_config.max_queued,
@@ -87,22 +96,92 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "limits"
     );
     
-    let (job_manager, manager_handle) = manager::new(manager_config, pool.clone());
+    // 10주차: 종료 시작 스위치. SIGTERM을 받으면 main이 cancel하고, handler(503)와 Manager가 듣는다.
+    let shutdown = CancellationToken::new();
+    
+    // 10/1-1. 신호 등록을 가장 먼저. 이 줄 전에 온 SIGTERM은 여전히 프로세스를 바로 끝낸다.
+    let mut term = signal(SignalKind::terminate())?;
+
+    let (job_manager, manager_handle) = manager::new(manager_config, pool.clone(), shutdown.clone());
     // JoinHandle을 버리면 task는 detach되어 계속 돈다. Manager는 서버와 수명이 같으므로 괜찮다 (10주차에 종료 연결).
     // 8주차: Manager 루프의 로그는 manager span 안에서 찍힌다.
-    tokio::spawn(job_manager.run().instrument(info_span!("manager")));
+    
+    // 10/1-2. Manager를 띄우고 JoinHandle을 "보관"한다 (5번에서 끝났는지 확인하려고).
+    let manager_task = tokio::spawn(job_manager.run().instrument(info_span!("manager")));
 
     let app = api::router(api::AppState {
-        pool,
+        // 10주차: 끝에서 pool.close()를 부르려고 main에도 하나 남긴다 (MySqlPool의 clone은 같은 pool을 가리킨다).
+        pool: pool.clone(),
         input_dir,
-        manager: manager_handle,
+        manager_handle,
         // 7주차: 실행 예산. 실험에서는 짧게 (예: 3000) 해서 timed_out을 본다.
         job_timeout_ms: env_or("JOB_TIMEOUT_MS", model::DEFAULT_JOB_TIMEOUT_MS)?,
+        shutdown: shutdown.clone(),
     });
 
+    // TODO(10주차-1): 정상 종료 흐름. 지금은 SIGTERM을 등록하지 않아 OS가 바로 끝낸다 (job-982, signal-lab TODO 1).
+    // signal-lab에서 한 것을 순서대로 옮긴다. 위의 tokio::spawn(job_manager.run()...)도 이 순서에 맞춰 옮긴다.
+    //
+    // 1. 신호 등록은 가능한 일찍 (bind 전에). 등록 전에 온 SIGTERM은 여전히 프로세스를 바로 끝낸다.
+    //      use tokio::signal::unix::{signal, SignalKind};
+    //      let mut term = signal(SignalKind::terminate())?;
+    // 2. Manager의 JoinHandle을 버리지 않고 보관한다 (확인용).
+    //      let manager_task = tokio::spawn(job_manager.run().instrument(info_span!("manager")));
+    // 3. 서버도 task로 띄운다. 서버를 멈추는 스위치는 따로 둔다 (server_stop).
+    //      let server_stop = CancellationToken::new();
+    //      let stop = server_stop.clone();
+    //      let server = axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await });
+    //      let server_task = tokio::spawn(async move { server.await });
+    // 4. SIGTERM을 기다렸다가 문을 닫는다: term.recv().await; → info! → shutdown.cancel();
+    //    (create_job·ready는 503, Manager는 claim을 멈추고 유예를 시작한다 — 10주차-2)
+    // 5. Manager가 끝나기를 기다리되 최대 shutdown_wait까지 (signal-lab TODO 5의 timeout(N, join)):
+    //      tokio::time::timeout(shutdown_wait, manager_task).await
+    //        Ok(Ok(()))  → info!("manager finished")
+    //        Ok(Err(e))  → error!(error = %e, "manager task failed")   (Manager panic — 코드 메모의 "Manager 감시")
+    //        Err(_)      → warn!(?shutdown_wait, "manager did not finish in time, exiting anyway")  (남은 Job은 9주차 복구가)
+    // 6. 이제 서버를 멈춘다: server_stop.cancel(); 그리고 server_task를 await (처리 중인 요청이 끝나면 돌아온다)
+    // 7. pool.close().await; info!("bye"); Ok(())
+    //
+    // 질문 (실험에서 확인): 서버를 4번(shutdown)에서 바로 멈추지 않고 6번까지 살려 두는 이유는?
+    //   (힌트: with_graceful_shutdown이 시작되면 새 연결을 받지 않는다. 그러면 503은 누가 받나?)
     let listener = TcpListener::bind("0.0.0.0:3000").await?;
     info!(addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, app).await?;
+    // --axum::serve(listener, app).await?;
+
+    // 10/1-3. 서버를 task로. 서버를 멈추는 스위치(server_stop)는 따로 둔다.
+    let server_stop = CancellationToken::new();
+    let stop = server_stop.clone();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move { 
+            stop.cancelled().await 
+        });
+    let server_task = tokio::spawn(async move { 
+        server.await 
+    }); 
+
+    // TODO(10주차-1): 종료 시 pool.close().await; info!("bye"); Ok(())
+    // 10/1-4. 이제 main은 비어 있다 → 신호를 기다린다. 받으면 문을 닫는다.
+    term.recv().await;
+    info!("SIGTERM received, shutting down");
+    shutdown.cancel();
+
+    // 10/1-5. Manager가 끝나기를 기다리되 최대 shutdown_wait까지 (signal-lab TODO 5의 timeout(N, join)).
+    match tokio::time::timeout(shutdown_wait, manager_task).await {
+        Ok(Ok(())) => info!("manager finished"),
+        Ok(Err(e)) => error!(error = %e, "manager task failed"),
+        Err(_) => warn!(?shutdown_wait, "manager did not finish in time, exiting anyway"),
+    }
+
+    // 10/1-6. 이제 서버를 멈춘다. 처리 중인 요청이 끝나면 돌아온다.
+    server_stop.cancel();
+    if let Err(e) = server_task.await {
+        error!(error = %e, "server task failed");
+    }
+
+    // 10/1-7. pool.close().await; info!("bye"); Ok(())
+    pool.close().await;
+    info!("bye");
+
     Ok(())
 }
 
