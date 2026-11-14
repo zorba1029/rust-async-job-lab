@@ -114,6 +114,9 @@
 | React 화면 (접수 폼, 목록, 진행량, 취소 버튼, GET polling) | 2~3주 | `frontend/`, compose 선택 profile |
 | Kubernetes 배포 (1 replica + Recreate, probe, migration Job, PVC) | 2~4주 | `infra/` |
 | idempotency key, SSE, 다중 replica claim/lease | 미정 | backend |
+| 보충 (11주차에 나온 후보, 직접 쓰는 Rust): `/debug/*`를 cargo feature로 숨기기 · 바이너리 healthcheck 모드 · SIGINT도 정상 종료 | 1~2주 | backend |
+
+순서 (2026-11-14 결정): 12주차까지 일정대로 첫 완성본을 끝낸 뒤 다음 phase에서 **React 화면을 먼저** 하고(전체 흐름을 화면에서 자연스럽게 보기 위해), 이어서 보충 항목을 진행한다.
 
 ---
 
