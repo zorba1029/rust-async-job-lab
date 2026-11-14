@@ -520,7 +520,6 @@ async fn cancel_job(
         return Err(ApiError::InvalidJobId);
     };
     
-    // let _ = &manager; 
     // TODO(7주차-4): Requested일 때 manager.notify_cancel(job_id)
     match request_cancel(&pool, job_id, clock::now_kst()).await {
         Ok(CancelOutcome::Cancelled) | Ok(CancelOutcome::AlreadyCancelled) => {

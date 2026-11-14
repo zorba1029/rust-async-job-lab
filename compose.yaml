@@ -85,7 +85,7 @@ services:
     #   앱이 기다리는 최대 시간(유예 5s + 최종 저장 재시도 10s + 1s = 16s)보다 길게 둔다.
     #   주의: 개발용 compose에서는 PID 1이 `sh -c "… cargo watch …"`라서 SIGTERM이 앱까지 전달되지 않는다.
     #   10주차 실험은 앱 프로세스에 직접 보낸다 (docker compose exec backend pkill -TERM -f target/debug/async-job-lab).
-    #   앱이 PID 1인 실행 이미지는 11주차.
+    #   앱이 PID 1인 실행 이미지: compose.image.yaml (11주차) — 그때는 docker compose stop만으로 정상 종료된다.
     stop_grace_period: 20s
     ports:
       - "127.0.0.1:3000:3000"

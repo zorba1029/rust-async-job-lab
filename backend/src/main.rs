@@ -83,10 +83,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_grace: Duration::from_millis(env_or("SHUTDOWN_GRACE_MS", 5_000)?),
     };
     
-    // 10주차: main이 Manager를 기다리는 최대 시간 = 유예 + 멈춘 Job의 최종 저장 재시도 예산 + 여유 1초.
-    //   compose의 stop_grace_period(20s)는 이것(기본 16초)보다 길어야 SIGKILL 전에 끝난다.
-    let shutdown_wait = manager_config.shutdown_grace + manager_config.finish_retry + Duration::from_secs(1);
-
     info!(
         n_max_running = manager_config.max_running,
         q_max_queued = manager_config.max_queued,
@@ -96,10 +92,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "limits"
     );
     
+    // 10주차: main이 Manager를 기다리는 최대 시간 = 유예 + 멈춘 Job의 최종 저장 재시도 예산 + 여유 1초.
+    //   compose의 stop_grace_period(20s)는 이것(기본 16초)보다 길어야 SIGKILL 전에 끝난다.
+    let shutdown_wait = manager_config.shutdown_grace + manager_config.finish_retry + Duration::from_secs(1);
+
     // 10주차: 종료 시작 스위치. SIGTERM을 받으면 main이 cancel하고, handler(503)와 Manager가 듣는다.
     let shutdown = CancellationToken::new();
     
-    // 10/1-1. 신호 등록을 가장 먼저. 이 줄 전에 온 SIGTERM은 여전히 프로세스를 바로 끝낸다.
+    // 10/1-1. signal 등록을 가장 먼저. 이 줄 전에 온 SIGTERM은 여전히 프로세스를 바로 끝낸다.
     let mut term = signal(SignalKind::terminate())?;
 
     let (job_manager, manager_handle) = manager::new(manager_config, pool.clone(), shutdown.clone());

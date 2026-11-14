@@ -1,0 +1,8 @@
+# 빌드 컨텍스트에 들어갈 것만 허용한다 (나머지는 전부 제외).
+# 허용 목록 방식이라 target/(수 GB), fixtures/, 비밀 파일 등이 실수로 이미지에 들어가지 않는다.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!migrations/

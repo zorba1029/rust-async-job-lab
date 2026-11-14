@@ -1,0 +1,23 @@
+# 11주차: 실행 이미지로 띄우기. compose.yaml 위에 겹쳐서 쓴다 (덮어쓰기 파일).
+#   docker compose -f compose.yaml -f compose.image.yaml up -d --build
+# mysql, 환경 변수, depends_on, stop_grace_period는 compose.yaml 것을 그대로 쓰고,
+# migrate·backend의 "무엇을 실행하나"만 바꾼다.
+#
+# !reset  : compose.yaml의 값을 지우고 기본값(이미지에 정해진 값)으로 돌린다
+# !override: 목록을 합치지 않고 이 값으로 바꾼다 (보통 volumes는 두 파일의 것이 합쳐진다)
+
+services:
+  migrate:
+    build: ./backend
+    image: async-job-lab:local
+    working_dir: !reset null
+    volumes: !reset []            # 소스 bind mount 없음: 이미지 안의 바이너리만 쓴다
+    command: ["/app/migrate"]
+
+  backend:
+    build: ./backend
+    image: async-job-lab:local
+    working_dir: !reset null
+    volumes: !override
+      - ./backend/fixtures:/data/input:ro   # 입력 로그만 마운트한다
+    command: !reset null          # 이미지의 CMD ["/app/async-job-lab"] → 앱이 PID 1

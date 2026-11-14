@@ -283,10 +283,12 @@ impl Manager {
         //
         // 질문 (구현 뒤 실험에서 확인):
         // - `if !self.shutting_down` 조건이 없으면 shutdown 팔은 어떻게 되나? (이미 취소된 token의 cancelled()는 매번 바로 Ready)
+        // 10/2-1. grace_over.cancel()를 Job task가 들고 있으므로, grace 끝나면 모든 task가 깨어난다. 그때 Job task는 무엇을 하고, Manager는 무엇을 하는가?
         let grace = tokio::time::sleep(Duration::from_secs(60 * 60 * 24 * 365));
         tokio::pin!(grace);
         
         loop {
+            // 10/2-2. 종료 중이고 실행 중인 Job이 없으면 루프를 끝낸다. (signal-lab TODO 2: grace 끝나면 task가 깨어나지만, task가 끝나지 않았을 수도 있다)
             if self.shutting_down && self.running.is_empty() {
                 info!("shutdown: no running jobs, manager exits");
                 break;
@@ -300,6 +302,7 @@ impl Manager {
                 self.recover().await;
             }
 
+            // 10/2-3. 복구가 끝났고 종료 중이 아니면, queued를 claim해서 실행한다.
             if self.recovered && !self.shutting_down {
                 self.start_ready_jobs().await;
             }
@@ -335,6 +338,7 @@ impl Manager {
                 Some(result) = self.running.join_next_with_id(), if !self.running.is_empty() => {
                     self.on_task_done(result).await;
                 },
+                // 10/2-4/1. 종료 시작을 들으면, 더 이상 claim하지 않고 grace를 맞춘다. grace 끝나면 grace_over를 cancel한다.
                 _ = self.shutdown.cancelled(), if !self.shutting_down => {
                     self.shutting_down = true;
                     grace.as_mut().reset(tokio::time::Instant::now() + self.config.shutdown_grace);
@@ -344,6 +348,7 @@ impl Manager {
                         "shutdown: stop claiming, waiting for running jobs"
                     );
                 },
+                // 10/2-4/2. grace가 끝나면 grace_over를 cancel한다. 모든 Job task가 들고 있는 clone이 깨어난다.
                 _ = &mut grace, if self.shutting_down && !self.grace_over.is_cancelled() => {
                     self.grace_over.cancel();   // 모든 Job task가 들고 있는 clone이 함께 깨어난다
                     warn!(

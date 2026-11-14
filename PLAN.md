@@ -29,10 +29,10 @@
 | | | **중간 검증** | API · 실행 · DB 기록 · 취소 연결 | |
 | 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ✅ |
 | 10 | 12/11~12 | 정상 종료 | SIGTERM, 접수 차단, 유예 후 취소 | ✅ |
-| 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ⬜ |
+| 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ✅ |
 | 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
 
-**다음 시작점:** 11주차 이미지·배포 준비 (멀티스테이지, non-root, ARM64, 앱이 PID 1 → `compose stop`으로 정상 종료 확인) → [`backend/PLAN.md`](backend/PLAN.md) 11주차 · 주간 기록: [`notes/`](notes/)
+**다음 시작점:** 12주차 통합 검증·문서 (자원 한도 실험, 통합 시나리오 재현 스크립트, README) — 실행 이미지(`compose.image.yaml`) 위에서 → [`backend/PLAN.md`](backend/PLAN.md) · 주간 기록: [`notes/`](notes/)
 
 ---
 
@@ -83,17 +83,17 @@
 
 - [x] `backend/fixtures/`에 작은 합성 로그 샘플 (실제 업무 로그는 저장소에 넣지 않음)
 - [x] 입력 디렉터리를 backend에 **read-only bind mount** (`./backend/fixtures` → `/data/input`, `INPUT_DIR`)
-- [ ] `.dockerignore`에도 같은 입력 경계 적용
+- [x] `.dockerignore`에도 같은 입력 경계 적용 (11주차: 허용 목록이라 `fixtures/`는 이미지에 안 들어감)
 
 ### 정상 종료 연동 (10주차) ✅
 
-- [x] compose `stop_grace_period`를 앱의 정리 시간보다 길게 (20s > 앱 최대 16s). 개발 compose는 PID 1이 sh라 `compose stop`의 SIGTERM이 앱에 안 닿음 → 11주차 이미지에서 확인
+- [x] compose `stop_grace_period`를 앱의 정리 시간보다 길게 (20s > 앱 최대 16s). 개발 compose는 PID 1이 sh라 `compose stop`의 SIGTERM이 앱에 안 닿음 → 11주차 실행 이미지에서 확인 (job-989 exit 0, `-t 3`이면 job-990 exit 137)
 
-### 실행용 이미지 (11주차) ⬜
+### 실행용 이미지 (11주차) ✅
 
-- [ ] 멀티스테이지 Dockerfile, 실행 이미지는 non-root
-- [ ] volume · 설정 · migration 실행 순서 정리, 비밀값이 이미지에 들어가지 않게
-- [ ] ARM64 검증 (배포 대상이 정해지면 AMD64도)
+- [x] 멀티스테이지 Dockerfile (`backend/Dockerfile`), 실행 이미지는 non-root (uid 10001), 앱이 PID 1 (exec 형식 CMD)
+- [x] volume · 설정 · migration 실행 순서 정리, 비밀값이 이미지에 들어가지 않게 (`compose.image.yaml`: 같은 이미지의 `/app/migrate` → backend, 입력만 read-only mount, 설정은 실행 때 환경 변수, `.dockerignore` 허용 목록)
+- [x] ARM64 검증 (Mac에서 빌드·실행). AMD64는 배포 대상이 정해지면
 - [ ] ⏸ **앱 계정(DML)과 migration 계정(DDL) 분리** (1주차에서 보류)
 - [ ] ⏸ `./mysql-data` bind mount는 macOS에서 `lower_case_table_names=2`로 동작. Linux 배포(값 0)와의 차이 검토, named volume 검토
 

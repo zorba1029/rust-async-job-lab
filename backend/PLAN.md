@@ -578,6 +578,31 @@ main                                   Manager::run                            J
 
 ---
 
+## 11주차 — 실행용 이미지 ✅
+
+| | 내용 |
+|---|---|
+| **입력** | 소스 |
+| **기능** | ① multi-stage 빌드(release) ② non-root 실행 ③ 앱이 PID 1 ④ migrate는 같은 이미지의 다른 바이너리 ⑤ 비밀값은 실행 때 환경 변수로 |
+| **출력** | `async-job-lab:local` 이미지, `docker compose stop`으로 정상 종료되는 컨테이너 |
+
+Rust 코드는 바꾸지 않았다. 준비(Claude): `backend/Dockerfile`, `backend/.dockerignore`(허용 목록), `compose.image.yaml`(`compose.yaml` 위에 겹쳐 migrate·backend만 이미지로).
+
+```bash
+docker compose -f compose.yaml -f compose.image.yaml up -d --build
+```
+
+선행 실습: `build-lab/` (release 최적화와 `black_box`, `include_str!`와 재빌드 조건)
+
+- [x] 이미지 확인: PID 1 `/app/async-job-lab`, `uid=10001(app)`, 앱 5.7MB(debug 20MB)·migrate 2.8MB, 이미지 106MB
+- [x] 실험 2(job-989): `docker compose stop` → SIGTERM … `bye`, `Exited (0)`, `failed(shutdown)` 650B — `pkill` 없이 10주차 흐름
+- [x] 실험 3(job-990): `docker compose stop -t 3` → 로그가 `waiting`에서 끊김, `Exited (137)` → 재시작 복구 `interrupted=["job-990"]`, `failed(process_interrupted)` 400B(마지막 checkpoint)
+  - 기록: [`notes/week-11.md`](../notes/week-11.md)
+
+**완료 기준:** 같은 compose 명령으로 이미지가 재현되고, 비밀값이 이미지에 없으며, `docker compose stop`이 앱의 정상 종료로 이어집니다.
+
+---
+
 ## 코드 메모
 
 | 항목 | 언제 |
@@ -598,7 +623,7 @@ main                                   Manager::run                            J
 | `save_progress`가 false/오류면 로그만 남기고 분석 계속 → 상태가 바뀌었으면 멈출지 (토큰으로 스스로 멈추기) | 9주차 복구 |
 | timeout은 분석 시작부터 잼 (queued 대기 시간은 예산 밖). 접수 시각 기준 예산이 필요한지 | 필요할 때 |
 | 첫 `tick()`이 즉시 완료돼 시작 직후 0을 저장 → `interval_at`으로 미룰지 | 필요할 때 |
-| 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 | 11주차 이미지 정리 때 |
+| 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 — 11주차 실행 이미지에도 그대로 들어 있음 | 12주차 |
 | handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |
 | DB 장애 중 Manager가 루프마다 claim 시도 (쉬지 못함) → claim 실패 후 백오프할지 | 필요할 때 |
 | 접수(insert+commit)가 Manager 루프 안에서 실행 → COMMIT 대기 동안 Manager 정지 (상한 = `DB_OP_TIMEOUT_MS`) | 필요할 때 |
@@ -612,3 +637,5 @@ main                                   Manager::run                            J
 | 단일 인스턴스 전제: 인스턴스가 둘이면 복구가 남의 running까지 failed로 → lease/heartbeat | 범위 밖 |
 | 유예 중 DB 장애: 멈춘 Job 저장 재시도(10s)와 main 대기(16s)가 맞물림 — 실험 안 함 | 필요할 때 |
 | SIGINT(Ctrl+C)도 같은 정리 흐름을 탈지 (지금은 SIGTERM만) | 필요할 때 |
+| 실행 이미지에 backend healthcheck 없음 (slim에 curl 없음) → 바이너리에 확인 모드를 넣을지 | 필요할 때 |
+| AMD64 이미지 (`--platform linux/amd64`) | 배포 대상이 정해지면 |
