@@ -129,8 +129,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //      let manager_task = tokio::spawn(job_manager.run().instrument(info_span!("manager")));
     // 3. 서버도 task로 띄운다. 서버를 멈추는 스위치는 따로 둔다 (server_stop).
     //      let server_stop = CancellationToken::new();
-    //      let stop = server_stop.clone();
-    //      let server = axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await });
+    //      let stop_clone = server_stop.clone();
+    //      let server = axum::serve(listener, app).with_graceful_shutdown(async move { stop_clone.cancelled().await });
     //      let server_task = tokio::spawn(async move { server.await });
     // 4. SIGTERM을 기다렸다가 문을 닫는다: term.recv().await; → info! → shutdown.cancel();
     //    (create_job·ready는 503, Manager는 claim을 멈추고 유예를 시작한다 — 10주차-2)
@@ -150,10 +150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 10/1-3. 서버를 task로. 서버를 멈추는 스위치(server_stop)는 따로 둔다.
     let server_stop = CancellationToken::new();
-    let stop = server_stop.clone();
+    let stop_clone = server_stop.clone();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move { 
-            stop.cancelled().await 
+            stop_clone.cancelled().await 
         });
     let server_task = tokio::spawn(async move { 
         server.await 

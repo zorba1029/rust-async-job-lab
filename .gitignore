@@ -13,3 +13,6 @@ mysql-data/
 .openidea/
 ~$*
 
+
+# 12주차 CPU 실험용 큰 입력 (scripts/experiment-cpu.sh가 만든다)
+backend/fixtures/big-*.log

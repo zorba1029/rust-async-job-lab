@@ -5,7 +5,7 @@
 **Rust 코드의 단계별 입력·기능·출력은 [`backend/PLAN.md`](backend/PLAN.md)** 에 있습니다.
 
 - 표시: ✅ 완료 · 🔶 진행 중 · ⬜ 예정 · ⏸ 보류
-- 진행 상황 기준일: 2026-11-07. 날짜는 계획서의 주말 일정이며 실제 진행에 맞춰 조정합니다.
+- 진행 상황 기준일: 2026-11-17 (12주 완료). 날짜는 계획서의 주말 일정이며 실제 진행에 맞춰 조정합니다.
 
 ---
 
@@ -30,9 +30,9 @@
 | 9 | 12/4~5 | 재시작 복구 | Queued 재적재, 이전 Running → Failed | ✅ |
 | 10 | 12/11~12 | 정상 종료 | SIGTERM, 접수 차단, 유예 후 취소 | ✅ |
 | 11 | 12/18~19 | 이미지·배포 준비 | 멀티스테이지, non-root, ARM64 | ✅ |
-| 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ⬜ |
+| 12 | 12/25~26 | 통합 검증·문서 | 자원 한도 실험, 통합 시나리오, README | ✅ |
 
-**다음 시작점:** 12주차 통합 검증·문서 (자원 한도 실험, 통합 시나리오 재현 스크립트, README) — 실행 이미지(`compose.image.yaml`) 위에서 → [`backend/PLAN.md`](backend/PLAN.md) · 주간 기록: [`notes/`](notes/)
+**12주 완료 (2026-11-17).** 다음은 새 프로젝트: 사용자 흐름부터 시작하는 실용 서비스(동시 예약 경쟁, 웹 화면 → backend → DB, 필요하면 Redis·Kafka). 이 lab의 회고는 [`notes/week-12.md`](notes/week-12.md) · 재현: `backend/scripts/run-all.sh`
 
 ---
 
@@ -99,11 +99,11 @@
 
 **완료 기준:** 새 컨테이너 환경에서 같은 compose 명령으로 재현되고 비밀값이 이미지에 없습니다.
 
-### 통합 검증 (12주차) ⬜
+### 통합 검증 (12주차) ✅
 
-- [ ] 실행 수 · DB pool · CPU 자원 한도를 바꿔 가며 관찰
-- [ ] 정상 · 포화 · 취소 · DB 장애 · 재시작 · 종료 통합 시나리오, 재현 스크립트(`backend/scripts/`)
-- [ ] README 완성
+- [x] 실행 수 · DB pool · CPU 자원 한도를 바꿔 가며 관찰 (`experiment-concurrency.sh`·`experiment-cpu.sh`·`experiment-pool.sh`)
+- [x] 정상 · 포화 · 취소 · DB 장애 · 재시작 · 종료 통합 시나리오, 재현 스크립트(`backend/scripts/`, `run-all.sh`로 5개)
+- [x] README 완성 (사용자 흐름 → API → 상태 → task/thread 구조 → 규칙과 증거 → 시나리오·실험)
 
 **완료 기준:** 원인과 결과를 Job trace, DB 레코드, HTTP 응답으로 함께 설명합니다.
 
@@ -122,13 +122,13 @@
 
 ## 6. 첫 완성본 인수 기준
 
-- [ ] Compose에서 빌드 · migration · 테스트 · 실행을 재현하고, MySQL 기록이 컨테이너 재생성 후에도 남는다.
-- [ ] 실행 수와 대기 수가 설정된 한도를 지키며 포화 시 명시적으로 거절한다.
-- [ ] 취소 요청 접수와 실제 종료를 구분하고 완료 상태를 한 번만 확정한다.
-- [ ] 파일 오류와 task panic을 추적하고 다른 Job의 처리를 유지한다.
-- [ ] 종료 시 새 접수를 차단하고 대기 및 실행 작업의 처리 결과를 확인한다.
-- [ ] DB 장애 · 재시작 복구 · 취소 · 과부하 · SIGTERM 시나리오와 이미지 빌드 검증이 남아 있다.
-- [ ] 코드의 Future, task, OS thread, 소유권, wake와 poll 관계를 설명한다.
+- [x] Compose에서 빌드 · migration · 테스트 · 실행을 재현하고, MySQL 기록이 컨테이너 재생성 후에도 남는다. (실행 이미지, `cargo test` 40개, `mysql-data`)
+- [x] 실행 수와 대기 수가 설정된 한도를 지키며 포화 시 명시적으로 거절한다. (`scenario-saturation.sh`)
+- [x] 취소 요청 접수와 실제 종료를 구분하고 완료 상태를 한 번만 확정한다. (`scenario-cancel.sh`, version 2)
+- [x] 파일 오류와 task panic을 추적하고 다른 Job의 처리를 유지한다. (`scenario-failure.sh`)
+- [x] 종료 시 새 접수를 차단하고 대기 및 실행 작업의 처리 결과를 확인한다. (`scenario-shutdown.sh` 1·2부)
+- [x] DB 장애 · 재시작 복구 · 취소 · 과부하 · SIGTERM 시나리오와 이미지 빌드 검증이 남아 있다. (`backend/scripts/`, 11주차)
+- [x] 코드의 Future, task, OS thread, 소유권, wake와 poll 관계를 설명한다. (README "내부 구조", 12주차 그려 보기·자원 실험. 백지에서 다시 그리기는 개인 복습으로)
 
 ## 7. 저장소 메모
 

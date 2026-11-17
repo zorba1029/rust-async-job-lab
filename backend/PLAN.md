@@ -603,6 +603,24 @@ docker compose -f compose.yaml -f compose.image.yaml up -d --build
 
 ---
 
+## 12주차 — 통합 검증 ✅
+
+| | 내용 |
+|---|---|
+| **입력** | 실행 이미지로 띄운 스택 |
+| **기능** | ① 시나리오 5개를 HTTP·DB·로그 세 증거로 판정 ② N·CPU·P 자원 실험 ③ README |
+| **출력** | `backend/scripts/` (lib, scenario 5개, run-all, experiment 3개), README |
+
+Rust 코드는 바꾸지 않았다. 스크립트는 Claude가 준비, 기대값과 판정 원칙은 함께 정함 ("에러가 없나"가 아니라 "나와야 할 것이 나왔나", 타이밍이 정하는 값은 판정하지 않음).
+
+- [x] 시나리오: 취소 15 · 포화 12 · 파일 오류·panic 18 · DB 장애 16 · 종료·복구 21 — 두 번 실행 모두 통과 (`run-all.sh`)
+- [x] 자원: N 2→4 기다리는 Job 35s→18s (thread 2개 그대로) / 계산하는 Job N=4에서 Job 하나 0.20→0.28s, CPU 1개 0.60s / P=1 + 긴 transaction → GET 1683ms, ready 503
+  - 기록: [`notes/week-12.md`](../notes/week-12.md)
+
+**완료 기준:** 원인과 결과를 Job trace, DB 레코드, HTTP 응답으로 함께 설명합니다.
+
+---
+
 ## 코드 메모
 
 | 항목 | 언제 |
@@ -623,7 +641,7 @@ docker compose -f compose.yaml -f compose.image.yaml up -d --build
 | `save_progress`가 false/오류면 로그만 남기고 분석 계속 → 상태가 바뀌었으면 멈출지 (토큰으로 스스로 멈추기) | 9주차 복구 |
 | timeout은 분석 시작부터 잼 (queued 대기 시간은 예산 밖). 접수 시각 기준 예산이 필요한지 | 필요할 때 |
 | 첫 `tick()`이 즉시 완료돼 시작 직후 0을 저장 → `interval_at`으로 미룰지 | 필요할 때 |
-| 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 — 11주차 실행 이미지에도 그대로 들어 있음 | 12주차 |
+| 실험용 `/debug/*` endpoint를 언제 지우거나 feature로 숨길지 — 11주차 실행 이미지에도 그대로 들어 있음 | 다음 phase |
 | handler 응답 형식 통일: Job API는 `error.rs`로 통일. `/debug/*`는 따로(`DebugError`) | 3주차에서 처리 |
 | DB 장애 중 Manager가 루프마다 claim 시도 (쉬지 못함) → claim 실패 후 백오프할지 | 필요할 때 |
 | 접수(insert+commit)가 Manager 루프 안에서 실행 → COMMIT 대기 동안 Manager 정지 (상한 = `DB_OP_TIMEOUT_MS`) | 필요할 때 |
@@ -639,3 +657,6 @@ docker compose -f compose.yaml -f compose.image.yaml up -d --build
 | SIGINT(Ctrl+C)도 같은 정리 흐름을 탈지 (지금은 SIGTERM만) | 필요할 때 |
 | 실행 이미지에 backend healthcheck 없음 (slim에 curl 없음) → 바이너리에 확인 모드를 넣을지 | 필요할 때 |
 | AMD64 이미지 (`--platform linux/amd64`) | 배포 대상이 정해지면 |
+| TraceLayer가 모든 5xx를 `ERROR … response failed`로 남김 → 의도한 거절(503 `queue_full`·`shutting_down`)도 ERROR. 503은 warn으로 낮출지 (12주차 포화 시나리오에서 봄) | 다음 phase |
+| panic 메시지가 tracing을 거치지 않음 (시각 없는 stderr 두 줄) → panic hook을 tracing으로 | 다음 phase |
+| `model.rs` `validate_v1~v3` dead_code 경고 (cargo test에서 보임) | 정리할 때 |
